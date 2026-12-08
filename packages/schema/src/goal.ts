@@ -12,13 +12,13 @@ export const State = Schema.Struct({
   id: Schema.String,
   objective: Schema.String,
   status: Status,
-  /** Why the goal last changed: the reviewer's reason, or what paused it. */
+  /** Why the goal last changed: the reviewer's reason, recovery note, or manual pause reason. */
   reason: optional(Schema.String),
   /** Continuations sent since the goal was set or last resumed. */
   rounds: Schema.Number,
-  /** A backstop for loops that stall detection misses. */
-  maxRounds: Schema.Number,
-  /** Rounds in a row without progress: no tool calls, or the same reason as the round before. */
+  /** Deprecated: goals no longer stop at a round cap. Kept optional for stored state compatibility. */
+  maxRounds: optional(Schema.Number),
+  /** Consecutive rounds without progress (no tool calls or repeated reason), used to escalate continuation prompts. */
   stalls: optional(Schema.Number),
   /** The server process that armed the goal. */
   boot: Schema.String,

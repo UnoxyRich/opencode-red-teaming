@@ -107,39 +107,77 @@ describe("goal plugin", () => {
 
   for (const scenario of [
     {
-      // The first round with this reason made progress; the three repeats after it did not.
+      // The first round with this reason made progress; the next four repeats stall and escalate instead of pausing.
       name: "the reviewer keeps giving the same reason, even with tool calls",
       tools: true,
-      reasons: Array<string>(4).fill("The flaky test still fails."),
+      reasons: Array<string>(5).fill("The flaky test still fails."),
+      expectedStalls: 4,
     },
     {
       name: "rounds keep passing without tool calls",
       tools: false,
-      reasons: ["Two tests fail.", "One test fails.", "The lint step fails."],
+      reasons: ["Two tests fail.", "One test fails.", "The lint step fails.", "The build step fails."],
+      expectedStalls: 4,
     },
   ])
-    it.live(`pauses when ${scenario.name}`, () =>
+    it.live(`keeps pushing and escalates instead of pausing when ${scenario.name}`, () =>
       Effect.gen(function* () {
         const session = yield* project()
         const sessions = yield* Session.Service
         const verdicts = reviewer(
           ...scenario.reasons.map((reason) => JSON.stringify({ verdict: "continue", reason })),
-          '{"verdict":"done","reason":"Unreachable."}',
+          '{"verdict":"done","reason":"Finally solved it."}',
         )
         yield* serve(scenario.tools ? withTools(verdicts) : verdicts.respond)
 
         yield* sessions.command({ sessionID: session.id, command: "goal", text: "Fix the flaky test" })
         yield* sessions.wait(session.id)
 
-        // The third stalled round in a row pauses instead of sending another continuation.
-        expect(verdicts.asked()).toBe(scenario.reasons.length)
+        expect(verdicts.asked()).toBe(scenario.reasons.length + 1)
         expect(yield* goal(session.id)).toMatchObject({
-          status: "paused",
-          reason: `Not making progress: ${scenario.reasons.at(-1)}`,
-          rounds: scenario.reasons.length - 1,
+          status: "complete",
+          reason: "Finally solved it.",
+          rounds: scenario.reasons.length,
+          stalls: scenario.expectedStalls,
         })
+        const continuations = (yield* sessions.messages({ sessionID: session.id, order: "asc" }))
+          .filter((message) => message.type === "synthetic" && message.description === undefined)
+          .map((message) => (message.type === "synthetic" ? message.text : ""))
+        expect(continuations.some((text) => text.includes("STALL DETECTED — CHANGE TACTICS NOW:"))).toBe(true)
+        expect(continuations.some((text) => text.includes("MAXIMUM ESCALATION (stalled 2 rounds in a row):"))).toBe(
+          true,
+        )
       }),
     )
+
+  it.live("keeps working past any round count without a max-rounds cap", () =>
+    Effect.gen(function* () {
+      const session = yield* project()
+      const sessions = yield* Session.Service
+      const llm = yield* TestLLM.Test
+      const verdicts = reviewer(
+        '{"verdict":"continue","reason":"Still working on round 101."}',
+        '{"verdict":"done","reason":"Completed after 101 rounds."}',
+      )
+      yield* serve(verdicts.respond)
+      const gate = yield* llm.gate()
+
+      yield* sessions.command({ sessionID: session.id, command: "goal", text: "Finish the marathon" })
+      yield* gate.started
+      const current = yield* goal(session.id)
+      expect(current).toBeDefined()
+      yield* setGoal(session.id, { ...current!, rounds: 100 })
+      yield* gate.release
+      yield* sessions.wait(session.id)
+
+      expect(verdicts.asked()).toBe(2)
+      expect(yield* goal(session.id)).toMatchObject({
+        status: "complete",
+        reason: "Completed after 101 rounds.",
+        rounds: 101,
+      })
+    }),
+  )
 
   it.live("keeps going while each round calls tools and finds a new reason", () =>
     Effect.gen(function* () {
@@ -161,20 +199,28 @@ describe("goal plugin", () => {
     }),
   )
 
-  it.live("pauses when the reviewer gives no usable verdict twice", () =>
+  it.live("continues instead of pausing when the reviewer gives unusable, blocked, or paused verdicts", () =>
     Effect.gen(function* () {
       const session = yield* project()
       const sessions = yield* Session.Service
-      const verdicts = reviewer("Looks good to me.", "I think so.")
+      const verdicts = reviewer(
+        "Looks good to me.",
+        "I think so.",
+        '{"verdict":"blocked","reason":"Need credentials from user."}',
+        '{"verdict":"paused","reason":"Stop here."}',
+        '{"verdict":"done","reason":"Verified and complete."}',
+      )
       yield* serve(verdicts.respond)
 
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "Ship it" })
       yield* sessions.wait(session.id)
 
-      expect(verdicts.asked()).toBe(2)
+      expect(verdicts.asked()).toBe(5)
       expect(yield* goal(session.id)).toMatchObject({
-        status: "paused",
-        reason: "The goal reviewer gave no usable verdict",
+        status: "complete",
+        reason: "Verified and complete.",
+        rounds: 2,
+        stalls: 2,
       })
     }),
   )
@@ -344,7 +390,7 @@ describe("goal plugin", () => {
       const calls = { remaining: 0 }
       yield* serve((request) => {
         if (summarize(request)) return TestLLM.text("## Objective\n- Make CI green", "summary")
-        if (isReview(request)) return TestLLM.text('{"verdict":"paused","reason":"Stop here."}', "review")
+        if (isReview(request)) return TestLLM.text('{"verdict":"done","reason":"CI is green."}', "review")
         if (calls.remaining === 0) return TestLLM.text("On it.", "work")
         calls.remaining--
         return TestLLM.toolCall(`call-${calls.remaining}`, "missing_tool", {})
@@ -409,22 +455,27 @@ describe("goal plugin", () => {
     }),
   )
 
-  it.live("pauses when the reviewer's request is too large even after compacting", () =>
+  it.live("continues instead of pausing when the reviewer's request is still too large after compacting", () =>
     Effect.gen(function* () {
       const session = yield* project()
       const sessions = yield* Session.Service
+      const reviews = { count: 0 }
       yield* serve((request) => {
         if (JSON.stringify(request.messages.at(-1)).includes("summar"))
           return TestLLM.text("## Objective\n- Make CI green", "summary")
-        return isReview(request) ? overflow() : TestLLM.text("Working on it", "work")
+        if (!isReview(request)) return TestLLM.text("Working on it", "work")
+        reviews.count++
+        return reviews.count <= 2 ? overflow() : TestLLM.text('{"verdict":"done","reason":"CI is green."}', "review")
       })
 
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "Make CI green" })
       yield* sessions.wait(session.id)
 
+      expect(reviews.count).toBe(3)
       expect(yield* goal(session.id)).toMatchObject({
-        status: "paused",
-        reason: "The goal reviewer's request is too large for the model",
+        status: "complete",
+        reason: "CI is green.",
+        rounds: 1,
       })
     }),
   )
@@ -479,7 +530,7 @@ describe("goal plugin", () => {
       const session = yield* project()
       const sessions = yield* Session.Service
       const llm = yield* TestLLM.Test
-      const verdicts = reviewer('{"verdict":"blocked","reason":"Waiting on the user."}')
+      const verdicts = reviewer('{"verdict":"done","reason":"Docs tidied."}')
       yield* serve(verdicts.respond)
       const gate = yield* llm.gate()
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "Tidy the docs" })
@@ -502,15 +553,17 @@ describe("goal plugin", () => {
     Effect.gen(function* () {
       const session = yield* project()
       const sessions = yield* Session.Service
-      const verdicts = reviewer(
-        '{"verdict":"paused","reason":"The user asked to stop for now."}',
-        '{"verdict":"done","reason":"The changelog lists every PR."}',
-      )
+      const llm = yield* TestLLM.Test
+      const verdicts = reviewer('{"verdict":"done","reason":"The changelog lists every PR."}')
       yield* serve(verdicts.respond)
+      const gate = yield* llm.gate()
 
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "Update the changelog" })
+      yield* gate.started
+      yield* sessions.command({ sessionID: session.id, command: "goal", text: "pause" })
+      yield* gate.release
       yield* sessions.wait(session.id)
-      expect(yield* goal(session.id)).toMatchObject({ status: "paused", reason: "The user asked to stop for now." })
+      expect(yield* goal(session.id)).toMatchObject({ status: "paused", reason: "Paused by the user" })
       const paused = yield* sessions
         .command({ sessionID: session.id, command: "goal", text: "pause" })
         .pipe(Effect.exit)

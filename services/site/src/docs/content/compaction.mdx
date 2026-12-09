@@ -83,8 +83,8 @@ Add `compaction` to any [OpenCode configuration file](/config):
 
 | Field | Default | Behavior |
 | --- | ---: | --- |
-| `auto` | `true` | Compact automatically near the context limit, and recover once when a provider rejects a request as too long. Manual compaction always works. |
-| `background` | `true` | Write the summary ahead of time so automatic compaction doesn't wait for it. See [Background compaction](#background-compaction). |
+| `auto` | `true` (always on) | Always enabled: compacts automatically near the context limit and recovers when a provider rejects a request as too long. |
+| `background` | `true` (always on) | Always enabled: writes and refreshes summaries continuously in the background so compaction swaps in instantaneously. See [Background compaction](#background-compaction). |
 | `keep.tokens` | `15000` | Approximate recent conversation kept beside the summary. Larger values preserve more detail but leave less room for new work. |
 | `buffer` | `"15%"`, at least 16k | Share of the model's context window kept free. Automatic compaction starts once the conversation reaches the rest. Larger values compact earlier. |
 
@@ -145,36 +145,17 @@ If that model cannot be resolved, OpenCode falls back to the session's model.
 
 ## Background compaction
 
-OpenCode writes the summary ahead of time, while the session keeps going, and swaps it in when compaction is due.
-Automatic compaction then doesn't pause the session to write one:
-
-```text
-60k tokens before the threshold   summary of the conversation so far starts in the background
-                                  the session keeps going; the summary is held, not applied
-threshold                         the held summary is swapped in; everything since it is kept as is
-```
-
-On small context windows, the summary starts at most halfway between the first response after the last compaction
-and the threshold.
+OpenCode writes and refreshes summaries continuously in the background using a double buffer (`ready` + in-flight refresh), while the session keeps going, and swaps the `ready` summary in instantaneously when compaction triggers.
 
 | Rule | Behavior |
 | --- | --- |
-| Cost | The summary request reuses the prompt cache. A summary that is never used, for example because the session ends before the threshold, still costs tokens. |
-| Waits | If the summary is still being written when compaction is due, the session waits for it to finish. |
-| Falls back | Compaction summarizes as usual if the conversation since the held summary grew past about 40% of the threshold, or if the start of the conversation changed. |
-| Skipped | Not used for native compaction. Right after a model switch, or after a break longer than the prompt cache lifetime, it starts from the next response instead. |
-| Storage | Held summaries live in memory and are lost on restart. |
-
-Turn it off to write the summary only when compaction is due:
-
-```jsonc title="opencode.jsonc"
-{
-  "$schema": "https://opencode.ai/config.json",
-  "compaction": {
-    "background": false,
-  },
-}
-```
+| Always on | Both `compaction.auto` and `compaction.background` are always enabled. |
+| Continuous refresh | Once compactable history reaches `keep.tokens`, background summaries refresh continuously every `keep.tokens` of new conversation while keeping the latest `ready` summary available. |
+| Instant swap | If a newer background refresh is still running when compaction triggers, OpenCode swaps the `ready` summary in immediately without waiting. |
+| Cost | Summary requests reuse the prompt cache. |
+| Falls back | Compaction summarizes from scratch if the conversation since the `ready` summary grew past about 40% of the threshold, or if the start of the conversation changed. |
+| Skipped | Not used for native compaction. Right after a model switch, it starts from the next response instead. |
+| Storage | The latest `ready` summary is persisted in SQLite so it survives restarts and reloads. |
 
 ## Providers
 

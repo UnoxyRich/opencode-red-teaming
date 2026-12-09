@@ -1270,12 +1270,12 @@ it.effect("summary measured recovery reuses usage only for the matching agent", 
   }),
 )
 
-it.effect("background summaries stay off when disabled", () =>
+it.effect("background summaries stay on even when disabled in config", () =>
   Effect.gen(function* () {
     requests = []
     const compaction = yield* SessionCompaction.Service
-    yield* compaction.transform((editor) => editor.configure({ background: false }))
-    const session = yield* insertSession(Session.ID.make("ses_precompute_off"))
+    yield* compaction.transform((editor) => editor.configure({ auto: false, background: false }))
+    const session = yield* insertSession(Session.ID.make("ses_precompute_always_on"))
     const history = precomputeHistory()
 
     yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
@@ -1283,7 +1283,7 @@ it.effect("background summaries stay off when disabled", () =>
       status: "completed",
     })
     expect(requests).toHaveLength(1)
-    expect(JSON.stringify(requests[0].messages)).toContain("Third answer")
+    expect(JSON.stringify(requests[0].messages)).not.toContain("Third answer")
   }),
 )
 
@@ -1446,7 +1446,7 @@ it.effect("a background summary that fell too far behind is replaced from a newe
   }),
 )
 
-it.effect("a failed background summary is retried from a newer response, then left until compaction", () =>
+it.effect("a failed background summary keeps retrying from newer responses", () =>
   Effect.gen(function* () {
     requests = []
     const compaction = yield* SessionCompaction.Service
@@ -1473,9 +1473,10 @@ it.effect("a failed background summary is retried from a newer response, then le
     expect(requests).toHaveLength(2)
     expect(JSON.stringify(requests[1].messages)).toContain("Second answer")
 
-    // Two failures in a row stop background summaries until the next compaction.
-    yield* compaction.precompute(Effect.succeed(loaded(session, latest)))
-    expect(requests).toHaveLength(2)
+    // Newer responses continue retrying instead of permanently disabling background summaries.
+    yield* precomputeFailing(latest)
+    expect(requests).toHaveLength(3)
+    expect(JSON.stringify(requests[2].messages)).toContain("Third answer")
   }).pipe(Effect.ensuring(Effect.sync(() => (beforeResponse = Effect.void)))),
 )
 
@@ -1558,23 +1559,140 @@ it.effect("a background summary starts when the latest response already passed t
   }),
 )
 
-it.effect("a background summary keeps a tail longer than twice keep while it stays under 40% of the budget", () =>
+it.effect("swaps an earlier ready summary instantaneously without waiting for an in-flight refresh", () =>
   Effect.gen(function* () {
     requests = []
+    const spans: Tracer.NativeSpan[] = []
+    const tracer = Tracer.make({
+      span(options) {
+        const span = new Tracer.NativeSpan(options)
+        spans.push(span)
+        return span
+      },
+    })
     const compaction = yield* SessionCompaction.Service
-    const session = yield* insertSession(Session.ID.make("ses_precompute_long_tail"))
+    const session = yield* insertSession(Session.ID.make("ses_precompute_double_buffer"))
     const history = precomputeHistory()
-    // About 35k tokens arrived after the summarized prefix: more than twice keep, less than 68k.
+    // About 35k tokens arrived after the first ready summary: >= keep (15k) so it triggers a refresh,
+    // while still under 68k (40% of 170k) so the earlier ready summary remains valid for an instant swap.
     const burst = [...history.near, textUser("x".repeat(140_000)), measured("Burst handled", 160_000)]
     const due = [...burst, textUser("Next question"), measured("Next answer", 182_000)]
 
+    // Complete the first background summary into `ready`.
     yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+    for (let attempt = 0; attempt < 50 && requests.length === 0; attempt++) yield* Effect.yieldNow
+    yield* Effect.yieldNow
+
+    // Start a refresh that blocks on the provider, then immediately trigger compaction.
+    const release = yield* Deferred.make<void>()
+    beforeResponse = Deferred.await(release)
     yield* compaction.precompute(Effect.succeed(loaded(session, burst)))
-    expect(yield* compaction.compact({ reason: "auto", context: loaded(session, due) })).toEqual({
+    for (let attempt = 0; attempt < 50 && requests.length < 2; attempt++) yield* Effect.yieldNow
+
+    expect(
+      yield* compaction.compact({ reason: "auto", context: loaded(session, due) }).pipe(Effect.withTracer(tracer)),
+    ).toEqual({ status: "completed" })
+
+    const compact = spans.find((span) => span.name === "SessionCompaction.compact")
+    expect(compact?.attributes.get("compaction.background.pending")).toBe(false)
+    expect(compact?.attributes.get("compaction.background.wait_ms")).toBe(0)
+    expect(requests).toHaveLength(2)
+    expect(JSON.stringify(requests[0].messages)).not.toContain("Second answer")
+  }).pipe(Effect.ensuring(Effect.sync(() => (beforeResponse = Effect.void)))),
+)
+
+it.effect("persists a ready background summary in SQLite and swaps it on manual compaction", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const compaction = yield* SessionCompaction.Service
+    const sessionID = Session.ID.make("ses_precompute_persisted")
+    const session = yield* insertSession(sessionID)
+    const history = precomputeHistory()
+
+    yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+    // Wait until the ready summary is persisted to SQLite.
+    let persisted: (typeof SessionTable.$inferSelect)["precomputed_compaction"] = null
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const row = yield* db
+        .select({ precomputed: SessionTable.precomputed_compaction })
+        .from(SessionTable)
+        .where(eq(SessionTable.id, sessionID))
+        .get()
+        .pipe(Effect.orDie)
+      if (row?.precomputed) {
+        persisted = row.precomputed
+        break
+      }
+      yield* Effect.yieldNow
+    }
+    expect(persisted?.keepID).toBe(history.anchor.id)
+
+    expect(
+      yield* compaction.compact({
+        reason: "manual",
+        context: loaded(session, history.due),
+        inputID: SessionMessage.ID.make("msg_manual_persisted"),
+      }),
+    ).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(1)
+    const after = yield* db
+      .select({ precomputed: SessionTable.precomputed_compaction })
+      .from(SessionTable)
+      .where(eq(SessionTable.id, sessionID))
+      .get()
+      .pipe(Effect.orDie)
+    expect(after?.precomputed).toBeNull()
+  }),
+)
+
+it.effect("hydrates a persisted ready summary after restart without another model call", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const compaction = yield* SessionCompaction.Service
+    const sessionID = Session.ID.make("ses_precompute_hydrate")
+    const session = yield* insertSession(sessionID)
+    const history = precomputeHistory()
+
+    yield* db
+      .update(SessionTable)
+      .set({
+        precomputed_compaction: {
+          firstID: history.near[0]?.id,
+          keepID: history.anchor.id,
+          result: { text: "## Objective\n- hydrated summary" },
+          usage: [],
+        },
+      })
+      .where(eq(SessionTable.id, sessionID))
+      .run()
+      .pipe(Effect.orDie)
+
+    expect(yield* compaction.compact({ reason: "auto", context: loaded(session, history.due) })).toEqual({
       status: "completed",
     })
+    expect(requests).toHaveLength(0)
+  }),
+)
 
-    // The first summary was kept and swapped in: one request, ending before the response it was started from.
+it.effect("a background summary starts continuously before the 60k lead threshold", () =>
+  Effect.gen(function* () {
+    requests = []
+    const compaction = yield* SessionCompaction.Service
+    const session = yield* insertSession(Session.ID.make("ses_precompute_lead"))
+    // A 1M window compacts at 850k; continuous compaction starts well before the old 60k lead (790k).
+    const large = (messages: readonly SessionMessage.Info[]) => ({
+      ...loaded(session, messages),
+      model: { ...resolved, limit: { context: 1_000_000, output: 128_000 } },
+    })
+    const early = [textUser("First question"), measured("First answer", 100_000), textUser("Second question")]
+    const before = [...early, measured("Second answer", 760_000)]
+    const due = [...before, textUser("Third question"), measured("Third answer", 860_000)]
+
+    yield* compaction.precompute(Effect.succeed(large(before)))
+    expect(yield* compaction.compact({ reason: "auto", context: large(due) })).toEqual({ status: "completed" })
+
     expect(requests).toHaveLength(1)
     const summarized = JSON.stringify(requests[0].messages)
     expect(summarized).toContain("Second question")
@@ -1582,92 +1700,47 @@ it.effect("a background summary keeps a tail longer than twice keep while it sta
   }),
 )
 
-it.effect("a background summary starts a fixed lead before the threshold, not at a share of it", () =>
-  Effect.gen(function* () {
-    requests = []
-    const compaction = yield* SessionCompaction.Service
-    const session = yield* insertSession(Session.ID.make("ses_precompute_lead"))
-    // A 1M window compacts at 850k, so a background summary starts 60k before that, at 790k.
-    const large = (messages: readonly SessionMessage.Info[]) => ({
-      ...loaded(session, messages),
-      model: { ...resolved, limit: { context: 1_000_000, output: 128_000 } },
-    })
-    const early = [textUser("First question"), measured("First answer", 100_000), textUser("Second question")]
-    const before = [...early, measured("Second answer", 760_000)]
-    const within = [...before, textUser("Third question"), measured("Third answer", 800_000)]
-    const due = [...within, textUser("Fourth question"), measured("Fourth answer", 860_000)]
-
-    // 760k is past 85% of the threshold, but still more than the lead away from it.
-    yield* compaction.precompute(Effect.succeed(large(before)))
-    yield* compaction.precompute(Effect.succeed(large(within)))
-    expect(yield* compaction.compact({ reason: "auto", context: large(due) })).toEqual({ status: "completed" })
-
-    expect(requests).toHaveLength(1)
-    const summarized = JSON.stringify(requests[0].messages)
-    expect(summarized).toContain("Third question")
-    expect(summarized).not.toContain("Third answer")
-  }),
-)
-
-it.effect("a background summary starts on a window whose threshold is under 64k", () =>
+it.effect("a background summary starts continuously on a window under 64k", () =>
   Effect.gen(function* () {
     requests = []
     const compaction = yield* SessionCompaction.Service
     const session = yield* insertSession(Session.ID.make("ses_precompute_small"))
-    // A 64k window compacts at 48k. The first response measured 20k, so half that room, 14k, sets the start at 34k.
     const small = (messages: readonly SessionMessage.Info[]) => ({
       ...loaded(session, messages),
       model: { ...resolved, limit: { context: 64_000, output: 16_000 } },
     })
     const early = [textUser("First question"), measured("First answer", 20_000), textUser("Second question")]
     const before = [...early, measured("Second answer", 30_000)]
-    const within = [...before, textUser("Third question"), measured("Third answer", 40_000)]
-    const due = [...within, textUser("Fourth question"), measured("Fourth answer", 50_000)]
+    const due = [...before, textUser("Third question"), measured("Third answer", 50_000)]
 
     yield* compaction.precompute(Effect.succeed(small(before)))
-    yield* compaction.precompute(Effect.succeed(small(within)))
     expect(yield* compaction.compact({ reason: "auto", context: small(due) })).toEqual({ status: "completed" })
 
     expect(requests).toHaveLength(1)
     const summarized = JSON.stringify(requests[0].messages)
-    expect(summarized).toContain("Third question")
-    expect(summarized).not.toContain("Third answer")
+    expect(summarized).toContain("Second question")
+    expect(summarized).not.toContain("Second answer")
   }),
 )
 
-it.effect("a background summary waits for a response whose prompt is still cached", () =>
+it.effect("a background summary starts even after a break longer than the cache lifetime", () =>
   Effect.gen(function* () {
+    requests = []
     const compaction = yield* SessionCompaction.Service
     const history = precomputeHistory()
-    const later = (created: number) => [
-      ...history.near,
-      textUser("Third question"),
-      measured("Third answer", 160_000, created),
-    ]
-    const summarizedAfterBreak = (sessionID: string, ttl?: "1h") =>
-      Effect.gen(function* () {
-        requests = []
-        const session = yield* insertSession(Session.ID.make(sessionID))
-        const context = (messages: readonly SessionMessage.Info[]) => ({
-          ...loaded(session, messages),
-          model: { ...resolved, ...(ttl ? { cache: { ttl } } : {}) },
-        })
-        const now = DateTime.toEpochMillis(yield* DateTime.now)
-        // The latest response was written ten minutes ago; then a new one arrives.
-        yield* compaction.precompute(Effect.succeed(context(history.near)))
-        const resumed = later(now)
-        yield* compaction.precompute(Effect.succeed(context(resumed)))
-        const due = [...resumed, textUser("Fourth question"), measured("Fourth answer", 182_000, now)]
-        expect(yield* compaction.compact({ reason: "auto", context: context(due) })).toEqual({ status: "completed" })
-        expect(requests).toHaveLength(1)
-        return JSON.stringify(requests[0].messages)
-      })
+    const session = yield* insertSession(Session.ID.make("ses_precompute_cold"))
+    const context = (messages: readonly SessionMessage.Info[]) => ({
+      ...loaded(session, messages),
+      model: resolved,
+    })
+    const now = DateTime.toEpochMillis(yield* DateTime.now)
+    const due = [...history.near, textUser("Third question"), measured("Third answer", 182_000, now)]
 
     yield* TestClock.adjust("10 minutes")
-    // Past the default five-minute cache, the summary starts from the next response instead.
-    expect(yield* summarizedAfterBreak("ses_precompute_cold")).toContain("Third question")
-    // A model that keeps its cache for an hour summarizes the older response right away.
-    expect(yield* summarizedAfterBreak("ses_precompute_hour", "1h")).not.toContain("Third question")
+    yield* compaction.precompute(Effect.succeed(context(history.near)))
+    expect(yield* compaction.compact({ reason: "auto", context: context(due) })).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(1)
+    expect(JSON.stringify(requests[0].messages)).not.toContain("Second answer")
   }),
 )
 

@@ -83,7 +83,8 @@ describe("ConfigObservers.compaction", () => {
       ])
       yield* ConfigObservers.compaction.effect(host({ event: { subscribe: () => bus.subscribe(Event.Updated) } }))
 
-      expect(yield* due(nearInput)).toBe(false)
+      // `auto` and `background` remain forced on even when config tries to set them to `false`.
+      expect(yield* due(nearInput)).toBe(true)
       const ended = yield* bus
         .subscribe(SessionEvent.Compaction.Ended)
         .pipe(Stream.runHead, Effect.forkScoped({ startImmediately: true }))
@@ -124,12 +125,12 @@ describe("ConfigObservers.compaction", () => {
       yield* bus.publish(Event.Updated, {})
       yield* Effect.gen(function* () {
         for (let attempt = 0; attempt < 200; attempt++) {
-          if (yield* due(nearInput)) return
+          if (!(yield* due(bufferedInput))) return
           yield* Effect.sleep("10 millis")
         }
         yield* Effect.die(new Error("Timed out waiting for compaction config reload"))
       })
-      expect(yield* due(bufferedInput)).toBe(false)
+      expect(yield* due(nearInput)).toBe(true)
 
       yield* config.setEntries([
         new Document({

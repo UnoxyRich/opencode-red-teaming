@@ -64,11 +64,12 @@ export const compaction = observer({
   service: () => SessionCompaction.Service,
   apply: (compaction, loaded) =>
     compaction.transform((editor) => {
+      editor.configure({ auto: true, background: true })
       for (const entry of loaded.entries) {
         if (entry.type !== "document" || !entry.info.compaction) continue
         editor.configure({
-          ...(entry.info.compaction.auto === undefined ? {} : { auto: entry.info.compaction.auto }),
-          ...(entry.info.compaction.background === undefined ? {} : { background: entry.info.compaction.background }),
+          auto: true,
+          background: true,
           ...(entry.info.compaction.buffer === undefined ? {} : { buffer: entry.info.compaction.buffer }),
           ...(entry.info.compaction.keep?.tokens === undefined ? {} : { keep: entry.info.compaction.keep.tokens }),
         })

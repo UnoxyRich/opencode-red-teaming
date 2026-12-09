@@ -16,7 +16,8 @@ import type { StreamOptions } from "@opencode/ai/internal"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
+import { Cause, Clock, Context, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
+import { eq } from "drizzle-orm"
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
@@ -37,6 +38,7 @@ import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
+import { SessionTable, type PersistedPrecomputedCompaction } from "./sql.js"
 import { SessionStore } from "./store.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
@@ -110,16 +112,29 @@ type Background = {
   readonly usage: (usage: SessionUsage.Recorded) => void
 }
 
-/** A background summary of everything before `keepID`, held until automatic compaction is due. */
-type Precomputed = {
+/** A completed background summary of everything before `keepID`, ready to swap in with zero wait. */
+type ReadySummary = {
   readonly firstID: SessionMessage.ID | undefined
   readonly keepID: SessionMessage.ID
-  /** The longest tail since `keepID` that compaction still accepts beside this summary. */
-  readonly tailLimit: number
-  /** Background summaries that failed since the last compaction, this one included once it has. */
-  readonly failures: number
+  readonly result: Result
+  readonly usage: ReadonlyArray<SessionUsage.Recorded>
+}
+
+/** An active background fiber writing a newer summary of everything before `keepID`. */
+type InFlightSummary = {
+  readonly id: symbol
+  readonly firstID: SessionMessage.ID | undefined
+  readonly keepID: SessionMessage.ID
   readonly usage: SessionUsage.Recorded[]
   readonly fiber: Fiber.Fiber<Result, Failure>
+}
+
+/** Double-buffered background compaction state per session. */
+type Precomputed = {
+  ready?: ReadySummary
+  inFlight?: InFlightSummary
+  lastAttemptedKeepID?: SessionMessage.ID
+  hydrated?: boolean
 }
 
 const NOTHING_TO_COMPACT: Failure = { error: { type: "compaction.unavailable", message: "Nothing to compact yet" } }
@@ -151,24 +166,14 @@ const TRANSCRIPT_CLIP = 2_000
 const IMAGE_TOKEN_ESTIMATE = 1_500
 const PDF_TOKEN_ESTIMATE = 2_000
 /**
- * Tokens before the ceiling at which a background summary starts. Writing one takes 30–60 s, and in that time the
- * conversation grows by a few thousand tokens at the median but by 25k or more one time in twenty, when large file
- * reads arrive together. How far ahead to start depends on that growth, not on the window, so the lead is fixed.
- */
-const PRECOMPUTE_LEAD = 60_000
-/** Prompt caches expire this long after their last use unless the model sets `cache.ttl`. */
-const CACHE_LIFETIME = 5 * 60_000
-/** A background summary starts only while this much of the latest response's cache lifetime is left. */
-const CACHE_MARGIN = 30_000
-/**
  * The most text a swapped-in summary keeps verbatim beside it, and the tail at which a held summary is replaced, as a
  * share of the budget. Tails are usually far shorter; the limit is there for bursts of large tool inputs or pasted
  * text. At 40%, a swapped-in context stays under about two thirds of the budget even with Claude's tokenizer, so the
  * next cycle keeps room; a longer tail makes compaction summarize from scratch instead.
  */
 const PRECOMPUTED_TAIL_SHARE = 0.4
-/** Failed background summaries after which no new one starts until the next compaction. */
-const PRECOMPUTE_MAX_FAILURES = 2
+/** Minimum new-token stride between continuous background summary refreshes on small windows. */
+const MIN_REFRESH_STRIDE = 1_000
 
 const SUMMARY_TEMPLATE = `You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -273,10 +278,53 @@ export const layer = Layer.effect(
       initial: () => ({ auto: true, keep: 15_000, background: true }),
       editor: (settings) => ({
         configure: (update) => {
-          Object.assign(settings, update)
+          Object.assign(settings, update, { auto: true, background: true })
         },
       }),
     })
+
+    const persistReady = (sessionID: SessionContext.Loaded["session"]["id"], ready: ReadySummary) => {
+      const payload: PersistedPrecomputedCompaction = {
+        firstID: ready.firstID,
+        keepID: ready.keepID,
+        result: ready.result,
+        usage: ready.usage,
+      }
+      return db
+        .update(SessionTable)
+        .set({ precomputed_compaction: payload })
+        .where(eq(SessionTable.id, sessionID))
+        .run()
+        .pipe(Effect.ignore)
+    }
+
+    const clearPersistedReady = (sessionID: SessionContext.Loaded["session"]["id"]) =>
+      db
+        .update(SessionTable)
+        .set({ precomputed_compaction: null })
+        .where(eq(SessionTable.id, sessionID))
+        .run()
+        .pipe(Effect.ignore)
+
+    const hydrateReady = (sessionID: SessionContext.Loaded["session"]["id"]) =>
+      db
+        .select({ precomputed: SessionTable.precomputed_compaction })
+        .from(SessionTable)
+        .where(eq(SessionTable.id, sessionID))
+        .get()
+        .pipe(
+          Effect.map((row): ReadySummary | undefined => {
+            const stored = row?.precomputed
+            if (!stored) return undefined
+            return {
+              firstID: stored.firstID,
+              keepID: stored.keepID,
+              result: stored.result,
+              usage: stored.usage,
+            }
+          }),
+          Effect.orElseSucceed(() => undefined),
+        )
 
     /** The model that writes the summary, and the request size it aims for. */
     const selectModel = Effect.fnUntraced(function* (
@@ -313,8 +361,13 @@ export const layer = Layer.effect(
         !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
       )
         return { status: "skipped" }
-      const held = precomputed.get(context.session.id)
+      let held = precomputed.get(context.session.id)
+      if (!held?.ready && !held?.hydrated) {
+        const persisted = yield* hydrateReady(context.session.id)
+        if (persisted) held = { ...held, ready: persisted, hydrated: true }
+      }
       precomputed.delete(context.session.id)
+      yield* clearPersistedReady(context.session.id)
       const native = context.model.compaction?.type === "native"
       const model = yield* selectModel(context, settings.buffer, native)
       // The provider just rejected this context, so the estimate ran low; the first attempt already aims below it.
@@ -343,14 +396,11 @@ export const layer = Layer.effect(
     })
 
     /**
-     * Once the context is within `PRECOMPUTE_LEAD` of the ceiling, summarizes everything before the latest response
-     * in the background. That is the prefix the provider just processed, so the summary request reads it from the
-     * prompt cache. The summary is held, not applied: swapping it in now would rewrite the prefix and throw away the
-     * cache for every step until compaction is actually due. One summary is held per Session until compaction takes
-     * it, or until it fails or falls too far behind, when a newer response replaces it.
-     *
-     * On a small window the lead is at most half the room the cycle started with, so the summary still covers more
-     * than the previous one.
+     * Continuously summarizes everything before the latest measured response in the background using a double buffer:
+     * a completed `ready` summary is kept warm while a newer `inFlight` fiber refreshes it as the session grows.
+     * That prefix is what the provider just processed, so the summary request reuses the prompt cache. Holding the
+     * summary until compaction is due keeps the live conversation's prefix intact and allows an instant 0ms swap
+     * even if a newer refresh is still in flight.
      */
     const precompute = Effect.fn("SessionCompaction.precompute")(function* <E>(
       load: Effect.Effect<SessionContext.Loaded, E>,
@@ -360,74 +410,134 @@ export const layer = Layer.effect(
       if (!settings.background || !settings.auto) return
       const context = yield* load
       if (context.model.compaction?.type === "native") return
-      // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
-      // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
+
       const ceiling = calculateCeiling(context.model.limit, settings.buffer)
       const estimate = given ?? estimatePrompt(context)
-      const first = context.messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
-      const cycleStart = first?.type === "assistant" && first.tokens ? promptTokens(first.tokens) : 0
-      if (total(estimate) < ceiling - Math.min(PRECOMPUTE_LEAD, (ceiling - cycleStart) / 2)) return
+      const minStart = Number.isFinite(ceiling) ? Math.min(settings.keep, Math.floor(ceiling / 4)) : settings.keep
+      if (total(estimate) < minStart) return
 
       const anchorIndex = context.messages.findLastIndex((message) => hasMeasuredPrompt(message, context.model.ref))
       const anchor = context.messages[anchorIndex]
       if (anchorIndex <= 0 || anchor?.type !== "assistant" || !anchor.tokens) return
+      if (splitConversation(context.messages.slice(0, anchorIndex), settings.keep) === undefined) return
 
       const sessionID = context.session.id
-      const existing = precomputed.get(sessionID)
-      const exit = existing?.fiber.pollUnsafe()
-      const failed = exit !== undefined && Exit.isFailure(exit)
-      const failures = (existing?.failures ?? 0) + (failed ? 1 : 0)
-      if (existing) {
-        const index = heldIndex(existing, context)
-        if (index >= 0 && !failed && tailTokens(context, index) <= existing.tailLimit) return
-        // Summarizing up to the same response again would repeat the same request.
-        if (index >= 0 && (existing.keepID === anchor.id || failures >= PRECOMPUTE_MAX_FAILURES)) return
-        yield* Effect.logInfo("background compaction replaced", {
-          sessionID,
-          keepID: existing.keepID,
-          reason: index < 0 ? "history changed" : failed ? "failed" : "fell behind",
-        })
-        yield* Fiber.interrupt(existing.fiber)
-        precomputed.delete(sessionID)
+      const entry: Precomputed = precomputed.get(sessionID) ?? {}
+      precomputed.set(sessionID, entry)
+
+      if (!entry.hydrated) {
+        entry.hydrated = true
+        if (!entry.ready) {
+          const persisted = yield* hydrateReady(sessionID)
+          if (persisted) entry.ready = persisted
+        }
       }
-      // After a model switch nothing is cached for the new model yet; wait until its first response has written it.
-      if (anchor.model.id !== context.model.ref.id || anchor.model.variant !== context.model.ref.variant) return
-      // The same once the latest response is older than the cache lifetime, as when the user comes back from a
-      // break: the summary would write the whole prefix again, at the same time as the next request.
-      const age = (yield* Clock.currentTimeMillis) - DateTime.toEpochMillis(anchor.time.created)
-      if (age > cacheLifetime(context.model.cache?.ttl) - CACHE_MARGIN) return
 
       const model = yield* selectModel(context, settings.buffer, false)
+      const capLimit = tailLimit(model.cap)
+
+      if (entry.inFlight) {
+        const exit = entry.inFlight.fiber.pollUnsafe()
+        const index = heldIndex(entry.inFlight, context)
+        if (exit !== undefined) {
+          if (Exit.isSuccess(exit) && index >= 0) {
+            const promoted: ReadySummary = {
+              firstID: entry.inFlight.firstID,
+              keepID: entry.inFlight.keepID,
+              result: exit.value,
+              usage: [...entry.inFlight.usage],
+            }
+            entry.ready = promoted
+            entry.inFlight = undefined
+            yield* persistReady(sessionID, promoted)
+          } else {
+            entry.inFlight = undefined
+          }
+        } else if (index < 0 || (!entry.ready && tailTokens(context, index) > capLimit)) {
+          yield* Effect.logInfo("background compaction replaced", {
+            sessionID,
+            keepID: entry.inFlight.keepID,
+            reason: index < 0 ? "history changed" : "fell behind",
+          })
+          yield* Fiber.interrupt(entry.inFlight.fiber)
+          entry.inFlight = undefined
+        }
+      }
+
+      let readyIndex = -1
+      if (entry.ready) {
+        readyIndex = heldIndex(entry.ready, context)
+        if (readyIndex < 0 || tailTokens(context, readyIndex) > capLimit) {
+          entry.ready = undefined
+          readyIndex = -1
+          yield* clearPersistedReady(sessionID)
+        }
+      }
+
+      if (entry.inFlight) return
+      // Summarizing up to the same response again would repeat the same request.
+      if (entry.lastAttemptedKeepID === anchor.id) return
+
+      if (entry.ready && readyIndex >= 0) {
+        if (entry.ready.keepID === anchor.id) return
+        const refreshStride = Math.min(settings.keep, Math.max(MIN_REFRESH_STRIDE, Math.floor(model.cap * 0.1)))
+        const newSinceReady = tailTokens(context, readyIndex + 1)
+        if (newSinceReady < refreshStride && total(estimate) < ceiling) return
+      }
+
+      // After a model switch nothing is cached for the new model yet; wait until its first response has written it.
+      if (anchor.model.id !== context.model.ref.id || anchor.model.variant !== context.model.ref.variant) return
+
+      const id = Symbol()
+      const firstID = context.messages[0]?.id
       const usage: SessionUsage.Recorded[] = []
+      entry.lastAttemptedKeepID = anchor.id
       const fiber = yield* summarize({ reason: "auto", context: model.context }, model.cap, settings.keep, {
         messages: context.messages.slice(0, anchorIndex),
         usage: (recorded) => usage.push(recorded),
       }).pipe(
+        Effect.tap((result) =>
+          Effect.gen(function* () {
+            const current = precomputed.get(sessionID)
+            if (!current || current.inFlight?.id !== id) return
+            const promoted: ReadySummary = {
+              firstID,
+              keepID: anchor.id,
+              result,
+              usage: [...usage],
+            }
+            current.ready = promoted
+            current.inFlight = undefined
+            yield* persistReady(sessionID, promoted)
+          }),
+        ),
         Effect.tapCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.void
-            : Effect.logWarning("background compaction failed", { sessionID, keepID: anchor.id, cause }),
+          Effect.gen(function* () {
+            const current = precomputed.get(sessionID)
+            if (current && current.inFlight?.id === id) current.inFlight = undefined
+            if (!Cause.hasInterruptsOnly(cause)) {
+              yield* Effect.logWarning("background compaction failed", { sessionID, keepID: anchor.id, cause })
+            }
+          }),
         ),
         Effect.withSpan("SessionCompaction.background", {
           attributes: { "session.id": sessionID, "compaction.keep_id": anchor.id },
         }),
         Effect.forkIn(scope),
       )
-      precomputed.set(sessionID, {
-        firstID: context.messages[0]?.id,
+      entry.inFlight = {
+        id,
+        firstID,
         keepID: anchor.id,
-        tailLimit: tailLimit(model.cap),
-        failures,
         usage,
         fiber,
-      })
+      }
     })
 
     /**
-     * The held summary plus everything since it, kept verbatim, when it still describes this conversation and that
-     * tail is short. Waits for a summary still being written. Undefined, after stopping the background work, when it
-     * cannot be used; compaction then summarizes as usual. A summary is plain text, so it serves any model, but a
-     * session that switched to native compaction compacts natively.
+     * Swaps in a completed `ready` summary immediately (0ms wait) when it still describes this conversation and its
+     * tail is within `tailLimit`. Otherwise awaits an active `inFlight` fiber when usable, or discards and interrupts
+     * background work so compaction summarizes from scratch.
      */
     const usePrecomputed = Effect.fnUntraced(function* (
       trigger: Trigger,
@@ -436,29 +546,49 @@ export const layer = Layer.effect(
       native: boolean,
     ): Effect.fn.Return<Result | undefined> {
       const context = trigger.context
-      const index = heldIndex(held, context)
-      if (native || index < 0 || tailTokens(context, index) > tailLimit(budget)) {
-        yield* Effect.logInfo("background compaction discarded", {
-          sessionID: context.session.id,
-          keepID: held.keepID,
-          reason: native ? "native compaction" : index < 0 ? "history changed" : "tail too long",
+      const limit = tailLimit(budget)
+
+      const readyIndex = !native && held.ready ? heldIndex(held.ready, context) : -1
+      if (!native && held.ready && readyIndex >= 0 && tailTokens(context, readyIndex) <= limit) {
+        const ready = held.ready
+        if (held.inFlight) yield* Fiber.interrupt(held.inFlight.fiber)
+        yield* Effect.annotateCurrentSpan({
+          "compaction.background.pending": false,
+          "compaction.background.wait_ms": 0,
+          "compaction.background.failed": false,
         })
-        yield* Fiber.interrupt(held.fiber)
-        return undefined
+        ready.usage.forEach((usage) => addSpent(context.session.id, usage))
+        return { ...ready.result, metadata: { keepID: ready.keepID, ...ready.result.metadata } }
       }
 
-      const pending = held.fiber.pollUnsafe() === undefined
-      const waitStarted = yield* Clock.currentTimeMillis
-      const exit = yield* Fiber.await(held.fiber).pipe(Effect.onInterrupt(() => Fiber.interrupt(held.fiber)))
-      yield* Effect.annotateCurrentSpan({
-        "compaction.background.pending": pending,
-        "compaction.background.wait_ms": (yield* Clock.currentTimeMillis) - waitStarted,
-        "compaction.background.failed": Exit.isFailure(exit),
-      })
-      if (Exit.isFailure(exit)) return undefined
-      // Background calls were billed as they finished; the compaction's message still shows what it cost.
-      held.usage.forEach((usage) => addSpent(context.session.id, usage))
-      return { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
+      const inFlight = held.inFlight
+      const inFlightIndex = !native && inFlight ? heldIndex(inFlight, context) : -1
+      if (!native && inFlight && inFlightIndex >= 0 && tailTokens(context, inFlightIndex) <= limit) {
+        const pending = inFlight.fiber.pollUnsafe() === undefined
+        const waitStarted = yield* Clock.currentTimeMillis
+        const exit = yield* Fiber.await(inFlight.fiber).pipe(Effect.onInterrupt(() => Fiber.interrupt(inFlight.fiber)))
+        yield* Effect.annotateCurrentSpan({
+          "compaction.background.pending": pending,
+          "compaction.background.wait_ms": (yield* Clock.currentTimeMillis) - waitStarted,
+          "compaction.background.failed": Exit.isFailure(exit),
+        })
+        if (Exit.isFailure(exit)) return undefined
+        // Background calls were billed as they finished; the compaction's message still shows what it cost.
+        inFlight.usage.forEach((usage) => addSpent(context.session.id, usage))
+        return { ...exit.value, metadata: { keepID: inFlight.keepID, ...exit.value.metadata } }
+      }
+
+      const discarded = inFlight ?? held.ready
+      const discardedIndex = inFlight ? inFlightIndex : readyIndex
+      if (discarded) {
+        yield* Effect.logInfo("background compaction discarded", {
+          sessionID: context.session.id,
+          keepID: discarded.keepID,
+          reason: native ? "native compaction" : discardedIndex < 0 ? "history changed" : "tail too long",
+        })
+      }
+      if (inFlight) yield* Fiber.interrupt(inFlight.fiber)
+      return undefined
     })
 
     const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate) => {
@@ -1016,7 +1146,10 @@ export const node = makeLocationNode({
  * Where the messages kept beside a held summary start, or -1 when the summary no longer describes this
  * conversation: a compaction or revert since replaced its start.
  */
-const heldIndex = (held: Precomputed, context: SessionContext.Loaded) => {
+const heldIndex = (
+  held: { readonly firstID: SessionMessage.ID | undefined; readonly keepID: SessionMessage.ID },
+  context: SessionContext.Loaded,
+) => {
   if (held.firstID !== context.messages[0]?.id) return -1
   return context.messages.findIndex((message) => message.id === held.keepID)
 }
@@ -1029,14 +1162,6 @@ const tailLimit = (budget: number) => Math.floor(budget * PRECOMPUTED_TAIL_SHARE
 
 const promptTokens = (tokens: { input: number; cache: { read: number; write: number } }) =>
   tokens.input + tokens.cache.read + tokens.cache.write
-
-const DURATION_UNITS = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }
-
-/** Milliseconds a prompt cache entry lives, from a `cache.ttl` such as "5m" or "1h". */
-const cacheLifetime = (ttl: string | undefined) => {
-  const match = ttl?.match(/^(\d+)(ms|s|m|h|d)$/)
-  return match ? Number(match[1]) * DURATION_UNITS[match[2] as keyof typeof DURATION_UNITS] : CACHE_LIFETIME
-}
 
 /** History loads from the latest completed compaction, so a previous one is always the first message. */
 const previousCompaction = (messages: ReadonlyArray<SessionMessage.Info>) => {

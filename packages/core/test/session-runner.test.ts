@@ -3148,10 +3148,6 @@ describe("SessionRunnerLLM", () => {
       scenario(`preserves the session request prefix during ${reason} compaction (${api.protocol.id})`, function* (s) {
         const agents = yield* Agent.Service
         const hooks = yield* PluginHooks.Service
-        const compaction = yield* SessionCompaction.Service
-        // The idle step past the threshold would start a background summary, which keeps the next prompt verbatim
-        // instead of summarizing it; this covers the summary written when compaction is due.
-        yield* compaction.transform((editor) => editor.configure({ background: false }))
         const agentID = Agent.ID.make("reviewer")
         const variant = Model.VariantID.make("test-variant")
         s.currentModel = LanguageModel.make({
@@ -3213,7 +3209,8 @@ describe("SessionRunnerLLM", () => {
           role: "user",
           content: [{ type: "text", text: SessionCompaction.buildPrompt(false) }],
         })
-        expect(userTexts(compact).includes("Retained recent request")).toBe(reason === "auto")
+        // With background compaction always on, the summary is precomputed before the next prompt arrives.
+        expect(userTexts(compact).includes("Retained recent request")).toBe(false)
         for (const field of [
           "model",
           "system",
@@ -3949,7 +3946,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(TestLLM.textWithUsage("Measured", "measured", 10_000))
     yield* s.runPrompt("Third real request")
     expect(s.requests).toHaveLength(5)
-    yield* s.llm.push(checkpoint("second"), TestLLM.textWithUsage("Continued", "continued", 10_000))
+    yield* s.llm.push(checkpoint("second"), TestLLM.textWithUsage("Continued", "continued", 1_000))
     yield* s.runPrompt("Fourth real request")
     expect(s.requests).toHaveLength(7)
     expect(userTexts(s.requests[6])).toEqual([
@@ -3959,10 +3956,8 @@ describe("SessionRunnerLLM", () => {
       "Fourth real request",
     ])
     expect(JSON.stringify(s.requests[6].messages)).not.toContain('"encrypted":"first"')
-    const compaction = yield* SessionCompaction.Service
-    yield* compaction.transform((editor) => editor.configure({ auto: false }))
     yield* replaySessionProjection(sessionID)
-    yield* s.llm.push(TestLLM.text("Disabled auto still replays", "disabled"))
+    yield* s.llm.push(TestLLM.text("Replayed checkpoint stays active", "replayed"))
     yield* s.runPrompt("Fifth real request")
     expect(s.requests).toHaveLength(8)
     expect(JSON.stringify(s.requests[7].messages)).toContain('"encrypted":"second"')
@@ -4198,30 +4193,22 @@ describe("SessionRunnerLLM", () => {
     expect(yield* s.inbox).toEqual([])
   })
 
-  scenario("does not recover provider context overflow when automatic compaction is disabled", function* (s) {
+  scenario("still recovers provider context overflow even when config attempts to disable automatic compaction", function* (s) {
     yield* setupOverflowRecovery(s)
     const compaction = yield* SessionCompaction.Service
     yield* compaction.transform((editor) => editor.configure({ auto: false }))
     yield* s.llm.push(
       TestLLM.failAfter(providerRejected({ message: "prompt too long", classification: "context-overflow" })),
-      TestLLM.text("Must not compact", "text-unexpected-summary"),
-      TestLLM.text("Must not retry", "text-unexpected-retry"),
+      TestLLM.text("## Objective\n- Always recover", "text-always-summary"),
+      TestLLM.text("Recovered automatically", "text-always-retry"),
     )
-    yield* s.admit("Continue")
-    expect((yield* s.resume.pipe(Effect.flip)).message).toBe("prompt too long")
+    yield* s.runPrompt("Continue")
 
-    expect(s.requests).toHaveLength(1)
-    expect(yield* s.context).toContainEqual(
-      expect.objectContaining({
-        type: "assistant",
-        finish: "error",
-        error: expect.objectContaining({ message: "prompt too long" }),
-      }),
-    )
-    expect(yield* s.context).not.toContainEqual(expect.objectContaining({ type: "compaction" }))
-    expect(yield* recordedEventTypes(sessionID)).not.toContain(
-      Bus.versionedType(SessionEvent.Compaction.Started.type, 1),
-    )
+    expect(s.requests).toHaveLength(3)
+    expect(yield* s.context).toMatchObject([
+      { type: "compaction", summary: "## Objective\n- Always recover" },
+      { type: "assistant", finish: "stop" },
+    ])
   })
 
   scenario("recovers from provider context overflow without a configured context limit", function* (s) {
@@ -4299,15 +4286,19 @@ describe("SessionRunnerLLM", () => {
 
   scenario("fits the output limit to the prompt size", function* (s) {
     s.currentModel = fittedOutputModel
-    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-fitted-first", 50_000))
+    yield* s.llm.push(
+      TestLLM.textWithUsage("Earlier answer", "text-fitted-first", 50_000),
+      TestLLM.text("## Objective\n- Precomputed", "text-fitted-bg"),
+    )
     yield* s.runPrompt("Earlier question")
     yield* s.llm.push(TestLLM.text("Continued", "text-fitted-final"))
     yield* s.runPrompt("Continue")
 
     expect(s.requests[0]?.maxTokens).toBe(64_000)
     // 1% of the window stays unused, since strict providers reject a request that overshoots it by a few tokens.
-    expect(s.requests[1]?.maxTokens).toBeLessThan(99_000 - 50_000)
-    expect(s.requests[1]?.maxTokens).toBeGreaterThan(99_000 - 50_000 - 200)
+    const continued = s.requests.at(-1)
+    expect(continued?.maxTokens).toBeLessThan(99_000 - 50_000)
+    expect(continued?.maxTokens).toBeGreaterThan(99_000 - 50_000 - 200)
   })
 
   scenario("caps the output limit a large model advertises", function* (s) {

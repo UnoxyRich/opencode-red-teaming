@@ -16,7 +16,23 @@ import type { Instruction } from "@opencode/schema/instruction"
 import type { Session } from "@opencode/schema/session"
 import type { CompactionPayload, MovePayload, SyntheticPayload } from "@opencode/schema/session-inbox"
 import type { RevertV1 } from "@opencode/schema/session-revert"
+import type { Money } from "@opencode/schema/money"
+import type { TokenUsage } from "@opencode/schema/token-usage"
 import type { Schema } from "effect"
+
+export type PersistedPrecomputedCompaction = {
+  readonly firstID?: SessionMessage.ID
+  readonly keepID: SessionMessage.ID
+  readonly result: {
+    readonly text: string
+    readonly native?: SessionMessage.Native
+    readonly metadata?: Record<string, unknown>
+  }
+  readonly usage: ReadonlyArray<{
+    readonly tokens: TokenUsage.Info
+    readonly cost: Money.USD
+  }>
+}
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
 type SessionMessageData = DistributiveOmit<
@@ -72,6 +88,7 @@ export const SessionTable = sqliteTable(
     /** The execution claim timestamp (historical column name; see SessionStore.claim). */
     time_suspended: integer(),
     resume_attempts: integer().notNull().default(0),
+    precomputed_compaction: text({ mode: "json" }).$type<PersistedPrecomputedCompaction>(),
   },
   (table) => [
     index("session_v2_project_idx").on(table.project_id),

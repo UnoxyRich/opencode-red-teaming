@@ -14,10 +14,12 @@ export const Percent = Schema.String.check(Schema.isPattern(/^([1-9]\d?(\.\d+)?)
 export type Percent = typeof Percent.Type
 
 export class Info extends Schema.Class<Info>("Config.Compaction")({
-  auto: Schema.Boolean.pipe(optional),
+  auto: Schema.Boolean.pipe(optional).annotate({
+    description: "Automatic compaction is always enabled (true).",
+  }),
   background: Schema.Boolean.pipe(optional).annotate({
     description:
-      "Write the summary in the background as the session nears automatic compaction, so it does not wait for one (default: true). A summary that is never used still costs tokens.",
+      "Background compaction is always enabled (true): writes summaries continuously in the background so compaction swaps in instantaneously.",
   }),
   keep: Keep.pipe(optional),
   buffer: Schema.Union([Percent, NonNegativeInt]).pipe(optional).annotate({

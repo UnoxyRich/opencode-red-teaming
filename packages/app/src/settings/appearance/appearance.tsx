@@ -1,6 +1,9 @@
 import { Component, Show } from "solid-js"
+import { Button } from "@opencode/ui/button"
 import { Select } from "@opencode/ui/select"
+import { Switch } from "@opencode/ui/switch"
 import { TextInput } from "@opencode/ui/text-input"
+import { useCatgirl } from "@/shell/catgirl/catgirl-store"
 import { useLanguage } from "@/runtime/i18n/language"
 import { ExternalLink } from "@/runtime/platform/external-link"
 import { SettingsList } from "@/settings/list"
@@ -73,6 +76,7 @@ const FontSetting: Component<{
 export const SettingsAppearance: Component = () => {
   const language = useLanguage()
   const appearance = createAppearanceSettingsController()
+  const catgirl = useCatgirl()
 
   return (
     <>
@@ -159,6 +163,46 @@ export const SettingsAppearance: Component = () => {
                 label={(option) => language.t(option.label)}
                 onSelect={(option) => option && appearance.reduceMotion.select(option.value)}
               />
+            </SettingsRow>
+
+            <SettingsRow
+              title="Catgirl Overlay"
+              description="Add, duplicate, or reset the floating catgirl overlay."
+            >
+              <div class="flex items-center gap-2">
+                <Button size="small" variant="neutral" onClick={() => catgirl.add()}>
+                  Add Catgirl
+                </Button>
+                <Button size="small" variant="ghost" onClick={() => catgirl.reset()}>
+                  Reset
+                </Button>
+              </div>
+            </SettingsRow>
+
+            <SettingsRow
+              title="Lock & Click-Through"
+              description="Pass all mouse clicks through the catgirl overlay to elements underneath."
+            >
+              <Switch
+                hideLabel
+                checked={catgirl.locked()}
+                onChange={(checked) => catgirl.setLocked(checked)}
+              >
+                Lock & Click-Through
+              </Switch>
+            </SettingsRow>
+
+            <SettingsRow
+              title="Hide Catgirl HUD"
+              description="Hide hover outlines, resize handles, and control buttons for a clean look."
+            >
+              <Switch
+                hideLabel
+                checked={catgirl.hideHud()}
+                onChange={(checked) => catgirl.setHideHud(checked)}
+              >
+                Hide Catgirl HUD
+              </Switch>
             </SettingsRow>
           </SettingsList>
         </div>

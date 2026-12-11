@@ -27,6 +27,8 @@ import { createPanelMotion, guardClosingFocus, panelOpacity, setPanelResizing } 
 import { createSidebarPeek } from "@/shell/sidebar-peek"
 import { windowDragEnabled } from "@/session/header/drag-area"
 import { useLayout } from "@/shell/state/layout"
+import { CatgirlOverlay } from "@/shell/catgirl/catgirl-overlay"
+import { useCatgirl } from "@/shell/catgirl/catgirl-store"
 
 type SidebarPose = { closed: number; peek: number | undefined }
 
@@ -285,6 +287,39 @@ function MainShell(props: ParentProps) {
       },
     },
   ])
+  const catgirl = useCatgirl()
+  command.register("catgirl", () => [
+    {
+      id: "catgirl.add",
+      title: "Catgirl: Add Overlay",
+      category: language.t("command.category.view"),
+      onSelect: () => catgirl.add(),
+    },
+    {
+      id: "catgirl.toggleLock",
+      title: catgirl.locked() ? "Catgirl: Unlock (Disable Click-Through)" : "Catgirl: Lock & Click-Through",
+      category: language.t("command.category.view"),
+      onSelect: () => catgirl.setLocked(!catgirl.locked()),
+    },
+    {
+      id: "catgirl.toggleHud",
+      title: catgirl.hideHud() ? "Catgirl: Show HUD" : "Catgirl: Hide HUD",
+      category: language.t("command.category.view"),
+      onSelect: () => catgirl.setHideHud(!catgirl.hideHud()),
+    },
+    {
+      id: "catgirl.reset",
+      title: "Catgirl: Reset to Default",
+      category: language.t("command.category.view"),
+      onSelect: () => catgirl.reset(),
+    },
+    {
+      id: "catgirl.clear",
+      title: "Catgirl: Remove All",
+      category: language.t("command.category.view"),
+      onSelect: () => catgirl.clear(),
+    },
+  ])
   const bottomTitlebar = () => mobile() && preferences.general.mobileTitlebarPosition() === "bottom"
   const dragInset = () => windowDragEnabled(platform) && !mobile()
 
@@ -410,6 +445,7 @@ function MainShell(props: ParentProps) {
           Last in order, so it stays below a bottom titlebar (also order-last, but earlier in the DOM). */}
       <div data-slot="composer-touch-bar-mount" class="order-last shrink-0" />
       <PluginSlot at="window.bottom" input={{}} />
+      <CatgirlOverlay />
       <ToastRegion />
       <UploadToastHost />
     </div>

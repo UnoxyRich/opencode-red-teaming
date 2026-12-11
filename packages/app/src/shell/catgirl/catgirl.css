@@ -1,0 +1,114 @@
+.catgirl-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.catgirl-item {
+  position: fixed;
+  user-select: none;
+  touch-action: none;
+  pointer-events: auto;
+  cursor: grab;
+  border-radius: 8px;
+}
+
+.catgirl-item[data-dragging="true"] {
+  cursor: grabbing;
+}
+
+.catgirl-item[data-locked="true"] {
+  pointer-events: none;
+  cursor: default;
+}
+
+.catgirl-item-hud {
+  position: absolute;
+  inset: -4px;
+  border-radius: 10px;
+  border: 1px dashed color-mix(in srgb, var(--v2-border-border-base, #ffffff) 35%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.catgirl-item:hover .catgirl-item-hud,
+.catgirl-item[data-controls-open="true"] .catgirl-item-hud,
+.catgirl-item[data-resizing="true"] .catgirl-item-hud {
+  opacity: 1;
+}
+
+.catgirl-resize-handle {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--v2-background-bg-layer-02, #2a2420);
+  border: 1px solid var(--v2-border-border-base, rgba(255, 255, 255, 0.25));
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  cursor: nesw-resize;
+  pointer-events: auto;
+}
+
+.catgirl-hud-actions {
+  position: absolute;
+  top: -10px;
+  left: -4px;
+  display: flex;
+  gap: 4px;
+  pointer-events: auto;
+}
+
+.catgirl-hud-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--v2-text-text-base, #f5f5f5);
+  background: var(--v2-background-bg-layer-02, #2a2420);
+  border: 1px solid var(--v2-border-border-base, rgba(255, 255, 255, 0.2));
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+}
+
+.catgirl-hud-button:hover {
+  background: var(--v2-background-bg-layer-03, #3a322d);
+}
+
+.catgirl-controls-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 220px;
+  padding: 10px;
+  font-size: 12px;
+  color: var(--v2-text-text-base);
+}
+
+.catgirl-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.catgirl-slider-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--v2-text-text-muted);
+}
+
+.catgirl-slider-input {
+  width: 100%;
+  accent-color: var(--v2-accent-accent-base, #e879f9);
+  cursor: pointer;
+}

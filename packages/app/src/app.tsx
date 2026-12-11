@@ -28,6 +28,7 @@ import { SessionTitleRegeneratorProvider } from "@/session/commands/regenerate-t
 import { LanguageProvider, UiI18nBridge, type Locale } from "@/runtime/i18n/language"
 import { ServerConnection, ServersProvider } from "@/runtime/server/registry"
 import { SettingsProvider } from "@/settings/model"
+import { CatgirlProvider } from "@/shell/catgirl/catgirl-store"
 import { TabsProvider } from "@/shell/tabs/tabs"
 import { ErrorPage } from "@/shell/errors/error"
 import { AppRoutes, File, preloadRoute } from "@/shell/routes/routes"
@@ -136,9 +137,11 @@ export function AppInterface(props: {
   return (
     <ServersProvider canonicalLocalServer={props.canonicalLocalServer} servers={props.servers}>
       <SettingsProvider>
-        <Dynamic component={props.router ?? baseRouter ?? Router} root={Root}>
-          <AppRoutes />
-        </Dynamic>
+        <CatgirlProvider>
+          <Dynamic component={props.router ?? baseRouter ?? Router} root={Root}>
+            <AppRoutes />
+          </Dynamic>
+        </CatgirlProvider>
       </SettingsProvider>
     </ServersProvider>
   )

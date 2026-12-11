@@ -1,5 +1,8 @@
+export type CatgirlAsset = "gif" | "loop"
+
 export type CatgirlInstance = {
   id: string
+  asset: CatgirlAsset
   x: number
   y: number
   size: number
@@ -21,6 +24,8 @@ export const CATGIRL_DEFAULT_OPACITY = 1
 export const CATGIRL_DEFAULT_X = 16
 
 export const CATGIRL_DEFAULT_Y = 16
+
+export const CATGIRL_DEFAULT_ASSET: CatgirlAsset = "gif"
 
 const DUPLICATE_OFFSET = 24
 
@@ -52,9 +57,10 @@ export function clampPosition(x: number, y: number, size: number, viewportWidth:
 }
 
 /** Creates a default bottom-left catgirl instance. */
-export function createDefaultCatgirl(id: string): CatgirlInstance {
+export function createDefaultCatgirl(id: string, asset: CatgirlAsset = CATGIRL_DEFAULT_ASSET): CatgirlInstance {
   return {
     id,
+    asset,
     x: CATGIRL_DEFAULT_X,
     y: CATGIRL_DEFAULT_Y,
     size: CATGIRL_DEFAULT_SIZE,
@@ -77,6 +83,7 @@ export function duplicateCatgirl(
 
   return {
     id,
+    asset: source.asset,
     x: position.x,
     y: position.y,
     size: clampSize(source.size),
@@ -114,6 +121,7 @@ export function updateCatgirl(
 
     return {
       id: item.id,
+      asset: patch.asset ?? item.asset,
       x: position.x,
       y: position.y,
       size,

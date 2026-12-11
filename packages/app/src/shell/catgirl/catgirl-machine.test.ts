@@ -36,16 +36,18 @@ describe("catgirl-machine", () => {
     const copy = duplicateCatgirl(base, "b", 1200, 800)
     expect(copy).toEqual({
       id: "b",
+      asset: "gif",
       x: 40,
       y: 40,
       size: 128,
       opacity: 1,
     })
 
-    const edge = { id: "edge", x: 1072, y: 672, size: 128, opacity: 0.7 }
+    const edge = { id: "edge", asset: "loop" as const, x: 1072, y: 672, size: 128, opacity: 0.7 }
     const edgeCopy = duplicateCatgirl(edge, "edge-2", 1200, 800)
     expect(edgeCopy).toEqual({
       id: "edge-2",
+      asset: "loop",
       x: 1048,
       y: 648,
       size: 128,
@@ -56,10 +58,11 @@ describe("catgirl-machine", () => {
   test("updates and removes instances cleanly", () => {
     const first = createDefaultCatgirl("first")
     const second = duplicateCatgirl(first, "second", 1200, 800)
-    const updated = updateCatgirl([first, second], "second", { size: 200, opacity: 0.5, x: 500 }, 1200, 800)
+    const updated = updateCatgirl([first, second], "second", { asset: "loop", size: 200, opacity: 0.5, x: 500 }, 1200, 800)
 
     expect(updated[1]).toEqual({
       id: "second",
+      asset: "loop",
       x: 500,
       y: 40,
       size: 200,

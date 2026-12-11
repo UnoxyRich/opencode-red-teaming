@@ -170,8 +170,11 @@ export const SettingsAppearance: Component = () => {
               description="Add, duplicate, or reset the floating catgirl overlay."
             >
               <div class="flex items-center gap-2">
-                <Button size="small" variant="neutral" onClick={() => catgirl.add()}>
+                <Button size="small" variant="neutral" onClick={() => catgirl.add("gif")}>
                   Add Catgirl
+                </Button>
+                <Button size="small" variant="neutral" onClick={() => catgirl.add("loop")}>
+                  Add Femme
                 </Button>
                 <Button size="small" variant="ghost" onClick={() => catgirl.reset()}>
                   Reset

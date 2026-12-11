@@ -3,6 +3,7 @@ import { ContextMenu } from "@opencode/ui/context-menu"
 import { Popover } from "@opencode/ui/popover"
 import { createSignal, For, Show } from "solid-js"
 import catgirlImage from "@/assets/catgirl.gif"
+import femmeImage from "@/assets/femme.webp"
 import {
   CATGIRL_MAX_OPACITY,
   CATGIRL_MAX_SIZE,
@@ -160,8 +161,8 @@ function CatgirlItemView(props: { item: CatgirlInstance }) {
       onPointerCancel={onDragEnd}
     >
       <img
-        src={catgirlImage}
-        alt="Catgirl"
+        src={props.item.asset === "loop" ? femmeImage : catgirlImage}
+        alt={props.item.asset === "loop" ? "Femme" : "Catgirl"}
         draggable={false}
         class="h-full w-full object-contain pointer-events-none select-none"
         style={{ opacity: props.item.opacity }}
@@ -215,6 +216,25 @@ function CatgirlItemView(props: { item: CatgirlInstance }) {
                     value={props.item.opacity}
                     onInput={(event) => catgirl.update(props.item.id, { opacity: Number(event.currentTarget.value) })}
                   />
+                </div>
+
+                <div class="flex items-center gap-1.5 pt-1">
+                  <Button
+                    size="small"
+                    variant={props.item.asset === "gif" ? "neutral" : "ghost"}
+                    class="flex-1"
+                    onClick={() => catgirl.update(props.item.id, { asset: "gif" })}
+                  >
+                    Catgirl GIF
+                  </Button>
+                  <Button
+                    size="small"
+                    variant={props.item.asset === "loop" ? "neutral" : "ghost"}
+                    class="flex-1"
+                    onClick={() => catgirl.update(props.item.id, { asset: "loop" })}
+                  >
+                    Femme
+                  </Button>
                 </div>
 
                 <div class="flex items-center gap-1.5 pt-1">
@@ -293,6 +313,13 @@ function CatgirlItemView(props: { item: CatgirlInstance }) {
           <ContextMenu.Content>
             <ContextMenu.Item onSelect={() => setControlsOpen(true)}>
               <ContextMenu.ItemLabel>Adjust Size & Opacity</ContextMenu.ItemLabel>
+            </ContextMenu.Item>
+            <ContextMenu.Item
+              onSelect={() => catgirl.update(props.item.id, { asset: props.item.asset === "loop" ? "gif" : "loop" })}
+            >
+              <ContextMenu.ItemLabel>
+                {props.item.asset === "loop" ? "Switch to Catgirl GIF" : "Switch to Femme"}
+              </ContextMenu.ItemLabel>
             </ContextMenu.Item>
             <ContextMenu.Item onSelect={() => catgirl.duplicate(props.item.id)}>
               <ContextMenu.ItemLabel>Duplicate</ContextMenu.ItemLabel>

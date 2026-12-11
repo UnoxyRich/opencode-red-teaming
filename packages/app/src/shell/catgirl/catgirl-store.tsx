@@ -3,6 +3,7 @@ import { Schema } from "effect"
 import { Persist, persisted } from "@/runtime/persistence/storage"
 import { Persistence } from "@/runtime/persistence/schema"
 import {
+  CATGIRL_DEFAULT_ASSET,
   CATGIRL_DEFAULT_OPACITY,
   CATGIRL_DEFAULT_SIZE,
   CATGIRL_DEFAULT_X,
@@ -11,11 +12,15 @@ import {
   duplicateCatgirl,
   removeCatgirl,
   updateCatgirl,
+  type CatgirlAsset,
   type CatgirlInstance,
 } from "./catgirl-machine"
 
+const CatgirlAssetSchema = Schema.Literals(["gif", "loop"])
+
 const CatgirlItemSchema = Persistence.struct({
   id: Schema.String,
+  asset: Persistence.fallback(CatgirlAssetSchema, () => CATGIRL_DEFAULT_ASSET),
   x: Persistence.fallback(Schema.Number, () => CATGIRL_DEFAULT_X),
   y: Persistence.fallback(Schema.Number, () => CATGIRL_DEFAULT_Y),
   size: Persistence.fallback(Schema.Number, () => CATGIRL_DEFAULT_SIZE),
@@ -52,13 +57,14 @@ export const { use: useCatgirl, provider: CatgirlProvider } = createSimpleContex
       items: [createDefaultCatgirl("default")],
     })
 
-    const add = () => {
+    const add = (asset?: CatgirlAsset) => {
       const bounds = viewport()
       const last = store.items[store.items.length - 1]
+      const nextAsset = asset ?? last?.asset ?? CATGIRL_DEFAULT_ASSET
 
       const item = last
-        ? duplicateCatgirl(last, nextId(), bounds.width, bounds.height)
-        : createDefaultCatgirl(nextId())
+        ? { ...duplicateCatgirl(last, nextId(), bounds.width, bounds.height), asset: nextAsset }
+        : createDefaultCatgirl(nextId(), nextAsset)
 
       setStore("items", [...store.items, item])
     }

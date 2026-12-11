@@ -293,7 +293,13 @@ function MainShell(props: ParentProps) {
       id: "catgirl.add",
       title: "Catgirl: Add Overlay",
       category: language.t("command.category.view"),
-      onSelect: () => catgirl.add(),
+      onSelect: () => catgirl.add("gif"),
+    },
+    {
+      id: "catgirl.addLoop",
+      title: "Catgirl: Add Femme",
+      category: language.t("command.category.view"),
+      onSelect: () => catgirl.add("loop"),
     },
     {
       id: "catgirl.toggleLock",

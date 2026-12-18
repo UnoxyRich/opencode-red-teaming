@@ -3,6 +3,7 @@ import { DateTime, Duration, Effect, Option, Queue, Schema, Stream } from "effec
 import { TestClock } from "effect/testing"
 import type { Plugin } from "@opencode/plugin/effect"
 import type { CommandDefinition } from "@opencode/plugin/effect/command"
+import type { SessionIdle } from "@opencode/plugin/effect/session"
 import { Event } from "@opencode/schema/event"
 import { Goal } from "@opencode/schema/goal"
 import { Database } from "@opencode/core/database/database"
@@ -70,7 +71,13 @@ const step = (
 const run = Effect.fnUntraced(function* (seed?: Goal.State) {
   const stored = new Map<string, Schema.Json>(seed ? [[`session:${sessionID}`, seed]] : [])
   const changed: unknown[] = []
-  const synthetics: Array<{ sessionID: string; text: string; description?: string }> = []
+  const synthetics: Array<{
+    sessionID: string
+    text: string
+    description?: string
+    metadata?: Record<string, unknown>
+  }> = []
+  let idleHook: ((event: SessionIdle) => Effect.Effect<void>) | undefined
   const handlers: { get?: (input: { sessionID: string }) => Effect.Effect<Goal.State | null> } = {}
   const events = yield* Queue.unbounded<Watched>()
   const commands: CommandDefinition[] = []
@@ -83,11 +90,14 @@ const run = Effect.fnUntraced(function* (seed?: Goal.State) {
       time: { created: DateTime.makeUnsafe(0) },
     }) as unknown as Session.Info
   const session: Partial<Plugin.Context["session"]> = {
-    // SAFETY: these tests drive the plugin through events and commands, not its session hooks.
-    hook: (() => Effect.void) as never,
+    // SAFETY: only the idle hook is exercised by this fixture.
+    hook: ((name: string, callback: (event: SessionIdle) => Effect.Effect<void>) =>
+      Effect.sync(() => {
+        if (name === "experimental.idle") idleHook = callback
+      })) as never,
     get: (input) => Effect.sync(() => info(input.sessionID)),
     update: () => Effect.void,
-    synthetic: ((input: { sessionID: string; text: string; description?: string }) =>
+    synthetic: ((input: (typeof synthetics)[number]) =>
       Effect.sync(() => {
         synthetics.push(input)
       })) as never,
@@ -136,6 +146,10 @@ const run = Effect.fnUntraced(function* (seed?: Goal.State) {
     goal: () => Option.getOrUndefined(Schema.decodeUnknownOption(Goal.State)(stored.get(`session:${sessionID}`))),
     changed,
     synthetics,
+    ordinarySynthetics: () => synthetics.filter((item) => !item.metadata?.timedReminder),
+    timedReminders: (kind: string) => synthetics.filter((item) => item.metadata?.timedReminder === kind),
+    idle: (background: SessionIdle["background"]) =>
+      idleHook?.({ sessionID, background }) ?? Effect.die("idle hook missing"),
     get: () => handlers.get?.({ sessionID }) ?? Effect.die("the goal RPC was not registered"),
     command: (text: string) =>
       Effect.forEach(commands, (definition) =>
@@ -197,7 +211,7 @@ describe("goal plugin waiting", () => {
         const plugin = yield* run()
         yield* plugin.command("Ship the release")
         expect(plugin.goal()).toMatchObject({ status: "active" })
-        const initialSynthetics = plugin.synthetics.length
+        const initialSynthetics = plugin.ordinarySynthetics().length
 
         // Waiting on background work: the execution ended with the goal still active.
         yield* plugin.emit("session.execution.succeeded")
@@ -206,7 +220,7 @@ describe("goal plugin waiting", () => {
         yield* plugin.emit("session.execution.started")
         yield* TestClock.adjust(Duration.minutes(5))
         expect(plugin.goal()).toMatchObject({ status: "active", rounds: 0 })
-        expect(plugin.synthetics).toHaveLength(initialSynthetics)
+        expect(plugin.ordinarySynthetics()).toHaveLength(initialSynthetics)
 
         yield* plugin.emit("session.execution.succeeded")
         yield* TestClock.adjust(GoalPlugin.WAIT_LIMIT)
@@ -216,8 +230,8 @@ describe("goal plugin waiting", () => {
           stalls: 1,
           reason: "No background progress for 30 minutes; pivoting to a new approach",
         })
-        expect(plugin.synthetics).toHaveLength(initialSynthetics + 1)
-        expect(plugin.synthetics.at(-1)?.text).toContain("No background progress for 30 minutes")
+        expect(plugin.ordinarySynthetics()).toHaveLength(initialSynthetics + 1)
+        expect(plugin.ordinarySynthetics().at(-1)?.text).toContain("No background progress for 30 minutes")
       }),
   )
 
@@ -225,7 +239,7 @@ describe("goal plugin waiting", () => {
     Effect.gen(function* () {
       const plugin = yield* run()
       yield* plugin.command("Ship the release")
-      const initialSynthetics = plugin.synthetics.length
+      const initialSynthetics = plugin.ordinarySynthetics().length
       yield* plugin.emit("session.execution.succeeded")
 
       // A subagent below the goal Session works past the limit; each of its steps restarts the wait.
@@ -235,7 +249,7 @@ describe("goal plugin waiting", () => {
       yield* plugin.step(grandchild)
       yield* TestClock.adjust(Duration.subtract(GoalPlugin.WAIT_LIMIT, Duration.minutes(1)))
       expect(plugin.goal()).toMatchObject({ status: "active", rounds: 0 })
-      expect(plugin.synthetics).toHaveLength(initialSynthetics)
+      expect(plugin.ordinarySynthetics()).toHaveLength(initialSynthetics)
 
       // Another Session's steps say nothing about this goal's work.
       yield* plugin.step(unrelated)
@@ -246,7 +260,61 @@ describe("goal plugin waiting", () => {
         stalls: 1,
         reason: "No background progress for 30 minutes; pivoting to a new approach",
       })
-      expect(plugin.synthetics).toHaveLength(initialSynthetics + 1)
+      expect(plugin.ordinarySynthetics()).toHaveLength(initialSynthetics + 1)
+    }),
+  )
+
+  it.effect("reminds an active goal every 30 minutes across execution changes and stops on pause", () =>
+    Effect.gen(function* () {
+      const plugin = yield* run()
+      yield* plugin.command("Ship the release")
+      yield* plugin.emit("session.execution.started")
+      yield* TestClock.adjust(Duration.minutes(29))
+      yield* plugin.step(sessionID, "session.step.ended")
+      expect(plugin.timedReminders("periodic")).toHaveLength(0)
+      yield* TestClock.adjust(Duration.minutes(1))
+      expect(plugin.timedReminders("periodic")).toHaveLength(1)
+      expect(plugin.timedReminders("periodic")[0]?.text).toContain("Ship the release")
+      expect(plugin.timedReminders("periodic")[0]?.text).toContain("Stay on track")
+      yield* plugin.emit("session.execution.started")
+      yield* TestClock.adjust(GoalPlugin.REMINDER_INTERVAL)
+      expect(plugin.timedReminders("periodic")).toHaveLength(2)
+      expect(plugin.goal()?.rounds).toBe(0)
+      yield* plugin.command("pause")
+      yield* TestClock.adjust(GoalPlugin.REMINDER_INTERVAL)
+      expect(plugin.timedReminders("periodic")).toHaveLength(2)
+      yield* plugin.command("resume")
+      yield* TestClock.adjust(GoalPlugin.REMINDER_INTERVAL)
+      expect(plugin.timedReminders("periodic")).toHaveLength(3)
+      yield* plugin.command("clear")
+      yield* TestClock.adjust(GoalPlugin.REMINDER_INTERVAL)
+      expect(plugin.timedReminders("periodic")).toHaveLength(3)
+    }),
+  )
+
+  it.effect("nudges a parent after a minute waiting on a subagent even when the child is progressing", () =>
+    Effect.gen(function* () {
+      const plugin = yield* run()
+      yield* plugin.command("Ship the release")
+      const background: SessionIdle["background"] = [
+        { kind: "subagent", sessionID, childSessionID: child, agent: "build", description: "Run CI" },
+      ]
+      yield* plugin.idle(background)
+      yield* plugin.emit("session.execution.succeeded")
+      yield* TestClock.adjust(Duration.seconds(45))
+      yield* plugin.step(child)
+      yield* TestClock.adjust(Duration.seconds(14))
+      expect(plugin.timedReminders("waiting")).toHaveLength(0)
+      yield* TestClock.adjust(Duration.seconds(1))
+      expect(plugin.timedReminders("waiting")).toHaveLength(1)
+      expect(plugin.timedReminders("waiting")[0]?.text).toContain("Do not procrastinate")
+      expect(plugin.goal()).toMatchObject({ status: "active", rounds: 0 })
+      yield* plugin.emit("session.execution.started")
+      yield* plugin.idle(background)
+      yield* plugin.emit("session.execution.succeeded")
+      yield* plugin.command("pause")
+      yield* TestClock.adjust(GoalPlugin.BACKGROUND_WAIT_LIMIT)
+      expect(plugin.timedReminders("waiting")).toHaveLength(1)
     }),
   )
 

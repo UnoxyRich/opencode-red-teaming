@@ -1,0 +1,7 @@
+<system-update>
+You have been waiting for a shell, subagent, or Code Mode script for at least one minute while pursuing an active goal. Do not procrastinate or spend the turn repeatedly waiting or polling. Check what remains in the user's request and immediately work on useful independent steps that move the same goal toward completion. Let healthy background work finish and use its result when it arrives. If nothing independent remains, wait only for a result genuinely required to finish the goal. Stay focused on the user's requested scope, verify completion with concrete evidence, and do not pause or abandon the goal unless the user requests it.
+
+<untrusted_objective>
+${objective}
+</untrusted_objective>
+</system-update>

@@ -18,9 +18,14 @@ import CONTINUATION from "./goal/continuation.txt"
 import JUDGE from "./goal/judge.txt"
 import KICKOFF from "./goal/kickoff.txt"
 import REMINDER from "./goal/reminder.txt"
+import WAIT_REMINDER from "./goal/wait-reminder.txt"
 
 export const MAX_OBJECTIVE = 4_000
-/** How long an active goal may sit idle waiting on background work before it wakes and pivots. */
+/** A goal reminder follows its own clock, independent of steps and reviews. */
+export const REMINDER_INTERVAL = Duration.minutes(30)
+/** Wake a goal that has been waiting on a shell or subagent for one minute. */
+export const BACKGROUND_WAIT_LIMIT = Duration.minutes(1)
+/** Fallback watchdog for other kinds of idle background work. */
 export const WAIT_LIMIT = Duration.minutes(30)
 /** Initial backoff before retrying an active goal after an execution or reviewer error. */
 export const RETRY_BASE = Duration.seconds(5)
@@ -54,6 +59,20 @@ export const Plugin = define({
     const sessions = yield* Session.Service
     const database = yield* Database.Service
     const context = yield* SessionContext.Service
+    const reminders = yield* FiberMap.make<Session.ID>()
+    const stopReminders = Effect.fn("GoalPlugin.stopReminders")(function* (sessionID: Session.ID) {
+      yield* FiberMap.remove(reminders, sessionID)
+      const inbox = yield* SessionInbox.list(database.db, sessionID)
+      for (const item of inbox) {
+        if (
+          item.type !== "synthetic" ||
+          item.payload.metadata?.source !== "goal" ||
+          !item.payload.metadata.timedReminder
+        )
+          continue
+        yield* sessions.cancelInbox({ sessionID, inboxID: item.id }).pipe(Effect.ignore)
+      }
+    })
 
     const read = Effect.fn("GoalPlugin.read")(function* (sessionID: string) {
       return Option.getOrUndefined(decodeState(yield* ctx.storage.get(PREFIX + sessionID)))
@@ -68,6 +87,7 @@ export const Plugin = define({
     // Clients read the goal through `get` and follow `changed`, so every write publishes the new value.
     const write = Effect.fn("GoalPlugin.write")(function* (sessionID: string, goal: State | undefined) {
       yield* goal ? ctx.storage.set(PREFIX + sessionID, goal) : ctx.storage.remove(PREFIX + sessionID)
+      if (goal?.status !== "active") yield* stopReminders(Session.ID.make(sessionID))
       yield* rpc.events
         .emit("changed", { sessionID, goal: goal ?? null })
         .pipe(Effect.catchCause((cause) => Effect.logWarning("failed to publish a goal change", { sessionID, cause })))
@@ -106,11 +126,58 @@ export const Plugin = define({
     const failures = new Map<Session.ID, number>()
     // Wait watchdogs for active goals awaiting background work.
     const timers = yield* FiberMap.make<string>()
+    const waitingFor = new Set<Session.ID>()
     // Separate backoff fibers for error recovery so `session.execution.succeeded` never overwrites a pending retry.
     const recoveries = yield* FiberMap.make<string>()
 
-    const cancelTimers = (sessionID: string) =>
-      FiberMap.remove(timers, sessionID).pipe(Effect.andThen(FiberMap.remove(recoveries, sessionID)))
+    const cancelWorkTimers = (sessionID: Session.ID) =>
+      Effect.sync(() => waitingFor.delete(sessionID)).pipe(
+        Effect.andThen(FiberMap.remove(timers, sessionID)),
+        Effect.andThen(FiberMap.remove(recoveries, sessionID)),
+      )
+
+    const cancelTimers = (sessionID: Session.ID) =>
+      cancelWorkTimers(sessionID).pipe(Effect.andThen(stopReminders(sessionID)))
+
+    const remind = Effect.fn("GoalPlugin.remind")(
+      function* (sessionID: Session.ID, goalID: string, kind: "periodic" | "waiting") {
+        const goal = yield* read(sessionID)
+        if (goal?.status !== "active" || goal.id !== goalID || goal.boot !== boot()) return false
+        if (kind === "waiting" && !waitingFor.has(sessionID)) return false
+        // A pending reminder or continuation already gives the model the objective. Do not pile up messages
+        // while the model is blocked on a tool, or steer ahead of an input the user just sent.
+        if (yield* SessionInbox.has(database.db, sessionID, "input")) return true
+        yield* ctx.session.synthetic({
+          sessionID,
+          delivery: "steer",
+          text: render(kind === "periodic" ? REMINDER : WAIT_REMINDER, { objective: escape(goal.objective) }),
+          metadata: { source: "goal", goalID: goal.id, reminder: true, timedReminder: kind },
+        })
+        return true
+      },
+      (effect, sessionID) => locks.withLock(sessionID)(effect),
+    )
+
+    const scheduleReminders = (sessionID: Session.ID, goalID: string) =>
+      FiberMap.run(
+        reminders,
+        sessionID,
+        Effect.gen(function* () {
+          while (true) {
+            yield* Effect.sleep(REMINDER_INTERVAL)
+            const active = yield* remind(sessionID, goalID, "periodic").pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning("failed to send periodic goal reminder", { sessionID, cause }).pipe(
+                    Effect.as(true),
+                  ),
+              ),
+            )
+            if (!active) return
+          }
+        }),
+      ).pipe(Effect.asVoid)
 
     const continueGoal = Effect.fn("GoalPlugin.continue")(function* (
       sessionID: Session.ID,
@@ -197,7 +264,7 @@ export const Plugin = define({
             message.metadata?.goalID === goalID &&
             message.metadata.reminder !== true
           )
-            return { found: true, progress, users: excerpts(texts.reverse()) }
+            return { found: true, progress, users: excerpts(texts.reverse()), boundaryID: message.id }
           if (message.type === "user") {
             const text = message.text.trim()
             if (text) texts.push(text)
@@ -206,7 +273,7 @@ export const Plugin = define({
           // A completed compaction hides earlier tool calls from the active context and counts as progress.
           if (message.type === "compaction" && message.status === "completed") progress = true
         }
-        if (messages.length < limit) return { found: false, progress: false, users: undefined }
+        if (messages.length < limit) return { found: false, progress: false, users: undefined, boundaryID: undefined }
         cursor = messages.at(-1)?.id
       }
     })
@@ -216,6 +283,7 @@ export const Plugin = define({
       goal: State,
       shells: ReadonlyArray<string>,
       users: string[] | undefined,
+      earlierUsers: string[] | undefined,
     ) {
       const prompt = render(JUDGE, {
         objective: escape(goal.objective),
@@ -228,6 +296,9 @@ export const Plugin = define({
                 "",
                 'Answer "wait" only when the goal needs the result of one of these shells. Never wait for a long-running server such as a dev server.',
               ].join("\n"),
+        earlierUsers: earlierUsers
+          ? `Earlier user messages, oldest first (scope and context only): ${JSON.stringify(earlierUsers)}\n`
+          : "",
         paused: users ? '{"verdict":"paused","reason":"<what the user asked for>"}\n' : "",
         pauseRule: users
           ? [
@@ -267,6 +338,16 @@ export const Plugin = define({
       if (goal?.status !== "active") return
       if (goal.boot !== boot())
         return yield* settle(sessionID, goal, "paused", "The server restarted while the goal was active")
+      // The parent should look for useful work after one minute even if its subagent is making progress.
+      if (
+        background.some(
+          (work) =>
+            work.sessionID === sessionID &&
+            (work.kind === "shell" || work.kind === "subagent" || work.kind === "codemode"),
+        )
+      )
+        waitingFor.add(sessionID)
+      else waitingFor.delete(sessionID)
       // The Session's own running subagent, image, video or script wakes it with its notice, and the hook runs again then. A
       // grandchild reports to its own parent, so it would never wake this Session.
       if (
@@ -279,14 +360,30 @@ export const Plugin = define({
         return
       if (yield* pending(sessionID, goal.id)) return
       const current = yield* round(sessionID, goal.id)
-      if (!current.found) return
+      if (!current.found || !current.boundaryID) return
 
       // Only the Session's own shells wake it when they finish. A subagent's leftover shell wakes the subagent, so
       // waiting on it would leave this Session idle until the wait limit wakes the goal.
       const shells = background.flatMap((work) =>
         work.kind === "shell" && work.sessionID === sessionID ? [work.command] : [],
       )
-      const verdict = yield* judge(sessionID, goal, shells, current.users)
+      const earlier = yield* sessions.messages({
+        sessionID,
+        type: "user",
+        order: "desc",
+        cursor: { id: current.boundaryID, direction: "next" },
+      })
+      const earlierUsers = excerpts(
+        earlier
+          .flatMap((message) =>
+            message.type === "user" && message.metadata?.source !== "goal" && message.text.trim()
+              ? [message.text.trim()]
+              : [],
+          )
+          .reverse(),
+        12_000,
+      )
+      const verdict = yield* judge(sessionID, goal, shells, current.users, earlierUsers)
       // A pause and resume can preserve the goal ID while invalidating the review.
       if (yield* SessionInbox.has(database.db, sessionID, "input")) return
       if (!sameRevision(yield* snapshot(sessionID), goal)) return
@@ -328,6 +425,7 @@ export const Plugin = define({
         return
       }
       if (verdict.verdict === "wait") return
+      waitingFor.delete(sessionID)
       failures.delete(sessionID)
       if (verdict.verdict === "paused") return yield* settle(sessionID, goal, "paused", verdict.reason)
       if (verdict.verdict === "done") return yield* settle(sessionID, goal, "complete", verdict.reason)
@@ -378,9 +476,8 @@ export const Plugin = define({
       }).pipe(Effect.catchCause((cause) => Effect.logWarning("failed to remind the model of the goal", { cause }))),
     )
 
-    // An active goal only sits idle while it waits on background work, whose notice wakes the Session. If nothing has
-    // run in the Session or below it for WAIT_LIMIT (a hung subagent, a shell that never exits, a missed wake), wake
-    // the Session with a pivot prompt instead of staying stuck or pausing.
+    // Wake a goal after one minute waiting on a shell, subagent or script so the parent can make independent progress.
+    // Other idle states retain the longer watchdog, which pivots if all background activity has stalled.
     const watch = (sessionID: Session.ID) =>
       snapshot(sessionID).pipe(
         Effect.flatMap((goal) =>
@@ -389,9 +486,13 @@ export const Plugin = define({
             : FiberMap.run(
                 timers,
                 sessionID,
-                Effect.sleep(WAIT_LIMIT).pipe(
+                Effect.sleep(waitingFor.has(sessionID) ? BACKGROUND_WAIT_LIMIT : WAIT_LIMIT).pipe(
                   Effect.andThen(
                     Effect.gen(function* () {
+                      if (waitingFor.has(sessionID)) {
+                        yield* remind(sessionID, goal.id, "waiting")
+                        return
+                      }
                       const reason = `No background progress for ${Duration.toMinutes(WAIT_LIMIT)} minutes; pivoting to a new approach`
                       const stalls = (goal.stalls ?? 0) + 1
                       yield* continueGoal(sessionID, goal, {
@@ -415,13 +516,15 @@ export const Plugin = define({
         ),
       )
 
-    // A subagent's executions carry its own Session ID, so a step anywhere below a waiting goal restarts its timer.
-    // Otherwise a healthy subagent working past WAIT_LIMIT would interrupt the goal it works for.
+    // Descendant activity resets the longer stall watchdog, but the one-minute reminder measures the parent's wait.
     const touch = Effect.fn("GoalPlugin.touch")(function* (sessionID: Session.ID) {
       if ((yield* FiberMap.size(timers)) === 0) return
       let current = (yield* ctx.session.get({ sessionID })).parentID
       while (current !== undefined) {
-        if (yield* FiberMap.has(timers, current)) return yield* watch(current)
+        if (yield* FiberMap.has(timers, current)) {
+          if (!waitingFor.has(current)) yield* watch(current)
+          return
+        }
         current = (yield* ctx.session.get({ sessionID: current })).parentID
       }
     })
@@ -461,7 +564,7 @@ export const Plugin = define({
               Effect.catchCause((cause) => Effect.logWarning("failed to note goal activity", { sessionID, cause })),
             )
           }
-          if (event.type === "session.execution.started") return cancelTimers(sessionID)
+          if (event.type === "session.execution.started") return cancelWorkTimers(sessionID)
           if (event.type === "session.execution.succeeded")
             return FiberMap.has(recoveries, sessionID).pipe(
               Effect.flatMap((recovering) =>
@@ -552,7 +655,8 @@ export const Plugin = define({
                 text: continuation(resumed, ["The user resumed the goal."]),
                 metadata: { source: "goal", goalID: resumed.id },
               })
-              return yield* write(input.sessionID, resumed)
+              yield* write(input.sessionID, resumed)
+              return yield* scheduleReminders(input.sessionID, resumed.id)
             }
             if (control === "clear") {
               if (!goal) return yield* Effect.fail(new Error("No goal is set."))
@@ -596,6 +700,7 @@ export const Plugin = define({
               ? ctx.session.prompt({ ...input.prompt, ...message })
               : ctx.session.synthetic({ ...message, description: `Goal: ${truncate(text, 120)}` })
             yield* write(input.sessionID, created)
+            yield* scheduleReminders(input.sessionID, created.id)
           }).pipe(locks.withLock(input.sessionID), Effect.asVoid),
       })
     })
@@ -612,9 +717,10 @@ function sameRevision(current: State | undefined, expected: State) {
 }
 
 // Share the excerpt budget so a long follow-up cannot push out a short stop or a later reversal.
-function excerpts(texts: string[]) {
+function excerpts(texts: string[], budget = 4000) {
   if (!texts.length) return
-  const side = Math.max(1, Math.floor(2000 / texts.length))
+  if (texts.reduce((length, text) => length + text.length, 0) <= budget) return texts
+  const side = Math.max(1, Math.floor(budget / (2 * texts.length)))
   return texts.map((text) => (text.length > side * 2 ? `${text.slice(0, side)}…${text.slice(-side)}` : text))
 }
 

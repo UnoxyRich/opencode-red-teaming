@@ -231,7 +231,9 @@ describe("goal plugin", () => {
         const prompt = Message.text(review.messages.at(-1)!)
         expect(prompt).not.toContain('"paused"')
         expect(prompt).not.toContain("Stop acting as the assistant")
-        expect(prompt).not.toContain("Stop the previous task")
+        expect(prompt).toContain(
+          'Earlier user messages, oldest first (scope and context only): ["Stop the previous task"]',
+        )
       }
     }),
   )
@@ -826,6 +828,9 @@ describe("goal plugin", () => {
       const reviews = (yield* llm.requests()).filter(isReview).map((request) => Message.text(request.messages.at(-1)!))
       expect(reviews[0]).toContain('["stop","Actually, keep going"]')
       expect(reviews[1]).not.toContain('"paused"')
+      expect(reviews[1]).toContain(
+        'Earlier user messages, oldest first (scope and context only): ["stop","Actually, keep going"]',
+      )
       expect(yield* goal(session.id)).toMatchObject({ status: "complete", rounds: 1 })
     }),
   )

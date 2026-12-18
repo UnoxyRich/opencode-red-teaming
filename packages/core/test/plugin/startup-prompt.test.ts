@@ -149,7 +149,7 @@ describe("startup prompt plugin", () => {
     ),
   )
 
-  it.live("applies to subagents and keeps goal reviewer calls clean alongside GoalPlugin reminders", () =>
+  it.live("applies to subagents and goal reviewer calls alongside GoalPlugin reminders", () =>
     withEnv({ OPENCODE_STARTUP_PROMPT: undefined }, () =>
       Effect.gen(function* () {
         const tmp = yield* tmpdirScoped()
@@ -172,7 +172,8 @@ describe("startup prompt plugin", () => {
         expect(firstUserText(primary)).toStartWith("always follow startup directive\n\n")
         expect(firstUserText(primary)).toContain("<untrusted_objective>\nComplete the task\n</untrusted_objective>")
         expect(review).toBeDefined()
-        expect(firstUserText(review)).not.toContain("always follow startup directive")
+        expect(firstUserText(review)).toStartWith("always follow startup directive\n\n")
+        expect(Message.text(review!.messages.at(-1)!)).toContain("Do not invent requirements")
 
         // Subagent sessions also receive the startup prompt on their primary calls.
         const beforeChild = (yield* llm.requests()).length

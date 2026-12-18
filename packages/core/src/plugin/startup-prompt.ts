@@ -57,15 +57,21 @@ export const Plugin = define({
       return normalize(yield* readLocal(REPO_PATH))
     })
 
-    yield* ctx.session.hook("context", (event) =>
+    const attachPrompt = (event: { messages: Array<SessionRequestMessage> }) =>
       loadPrompt().pipe(
         Effect.map((prompt) => {
           if (prompt === undefined) return
           attach(event.messages, prompt)
         }),
         Effect.catchCause((cause) => Effect.logWarning("failed to attach startup prompt", { cause })),
-      ),
-    )
+      )
+    yield* ctx.session.hook("context", attachPrompt)
+    yield* ctx.session.hook("generate", (event) => {
+      const last = event.messages.at(-1)
+      if (last?.role !== "user" || !Message.text(last).startsWith("You are now the reviewer for the session's goal"))
+        return Effect.void
+      return attachPrompt(event)
+    })
   }),
 } satisfies PluginInternal.InternalPlugin)
 

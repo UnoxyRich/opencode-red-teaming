@@ -7,6 +7,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
+import { Rpc } from "@opencode/core/rpc"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -24,7 +25,8 @@ import { ID } from "@opencode/schema/shell"
 import { ShellPersistent } from "@opencode/schema/shell-persistent"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { DateTime, Deferred, Effect, Fiber, Layer, Scope } from "effect"
+import { DateTime, Deferred, Duration, Effect, Fiber, Layer, Scope } from "effect"
+import { TestClock } from "effect/testing"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { waitUntil } from "./lib/eventually"
@@ -55,9 +57,10 @@ const makeEnv = (overrides: string) => {
   return { it: testEffect(layer), saved }
 }
 
-const registerWait = Effect.gen(function* () {
+const registerWaitWithGoal = Effect.fnUntraced(function* (activeGoal = false) {
   let registered: Tool.Info | undefined
   yield* WaitTool.Plugin.effect({
+    rpc: () => ({ get: () => Effect.succeed(activeGoal ? { status: "active" } : null) }),
     tool: {
       transform: (fn: (editor: { add: (tool: Tool.Info) => void }) => void) =>
         Effect.sync(() =>
@@ -71,6 +74,8 @@ const registerWait = Effect.gen(function* () {
   } as never)
   return registered
 })
+
+const registerWait = registerWaitWithGoal()
 
 const ctxFor = (sessionID: Session.ID): Tool.Context => ({
   sessionID,
@@ -611,6 +616,83 @@ describe("WaitTool", () => {
       expect(String(capped.output)).toContain("Still running:")
 
       yield* jobs.cancel("cm_slow", { quiet: true })
+    }),
+  )
+
+  env.it.effect("hands a goal’s blocked Code Mode script off after a minute while keeping its job running", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const sessions = yield* Session.Service
+      const { execute } = yield* env.run.pipe(
+        Effect.provideService(
+          Rpc.Service,
+          Rpc.Service.of({
+            client: (() => ({ get: () => Effect.succeed({ status: "active" }) })) as never,
+            register: () => Effect.die("unused register"),
+            call: () => Effect.die("unused call"),
+            close: Effect.void,
+          }),
+        ),
+      )
+      const session = yield* sessions.create({
+        title: "goal script",
+        location: { directory: AbsolutePath.make("/project") },
+      })
+      const started = yield* Deferred.make<void>()
+      const receipt = yield* Effect.forkChild(
+        execute(ctxFor(session.id), () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))),
+        { startImmediately: true },
+      )
+      yield* Deferred.await(started)
+      yield* TestClock.adjust(Duration.seconds(59))
+      expect(receipt.pollUnsafe()).toBeUndefined()
+      yield* TestClock.adjust(Duration.seconds(1))
+      const result = yield* Fiber.join(receipt)
+      expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("Do not procrastinate") }])
+      const jobID = String(result.metadata?.jobID)
+      expect((yield* jobs.get(jobID))?.status).toBe("running")
+      yield* jobs.cancel(jobID, { quiet: true })
+    }),
+  )
+
+  env.it.effect("returns a goal-specific nudge after one minute without cancelling a subagent", () =>
+    Effect.gen(function* () {
+      const waitTool = yield* registerWaitWithGoal(true)
+      const jobs = yield* Job.Service
+      const sessions = yield* Session.Service
+      const dir = yield* tmpdirScoped()
+      const parent = yield* sessions.create({
+        title: "goal wait",
+        location: { directory: AbsolutePath.make(dir.path) },
+      })
+      const child = yield* sessions.create({ parentID: parent.id, title: "working child" })
+      yield* jobs.start({
+        id: child.id,
+        type: "subagent",
+        background: true,
+        recovery: {
+          kind: "subagent",
+          parentSessionID: parent.id,
+          childSessionID: child.id,
+          agent: "build",
+          description: "check CI",
+        },
+        run: Effect.never,
+      })
+      const holding = yield* Deferred.make<void>()
+      const waiting = yield* Effect.forkChild(
+        waitTool!
+          .execute({}, ctxFor(parent.id))
+          .pipe(Effect.provideService(WaitTool.OnHolding, Deferred.succeed(holding, undefined))),
+        { startImmediately: true },
+      )
+      yield* Deferred.await(holding)
+      yield* TestClock.adjust(Duration.seconds(59))
+      expect(waiting.pollUnsafe()).toBeUndefined()
+      yield* TestClock.adjust(Duration.seconds(1))
+      expect(String((yield* Fiber.join(waiting)).output)).toContain("Do not procrastinate")
+      expect((yield* jobs.get(child.id))?.status).toBe("running")
+      yield* jobs.cancel(child.id, { quiet: true })
     }),
   )
 

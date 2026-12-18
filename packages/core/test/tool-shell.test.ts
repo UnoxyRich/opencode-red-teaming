@@ -159,9 +159,13 @@ const executionNode = makeGlobalNode({
   deps: [Bus.node, SessionStore.node],
 })
 
+let activeGoal = false
+// This fixture registers only the shell plugin, so no goal RPC is installed.
+const goalRpc = (() => ({ get: () => Effect.succeed(activeGoal ? { status: "active" } : null) })) as never
+
 const shellPluginSupervisor = makeLocationNode({
   name: "test/shell-plugins",
-  layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
+  layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin, { rpc: goalRpc })),
   deps: [
     Agent.node,
     Config.node,
@@ -2105,6 +2109,7 @@ describe("ShellTool", () => {
           name: `test/shell-plugins-${channel}`,
           layer: Layer.effectDiscard(
             registerToolPlugin(ShellTool.Plugin, {
+              rpc: goalRpc,
               app: { name: "opencode", version: "test", channel },
             }),
           ),
@@ -2253,6 +2258,39 @@ describe("ShellTool", () => {
         )
       }),
     { timeout: 15_000 },
+  )
+
+  it.live("caps an active goal's foreground shell wait at one minute without stopping the process", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          activeGoal = true
+          const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
+          const context: Context = {
+            sessionID,
+            ...toolIdentity,
+            id: CallID.make("call-goal-shell"),
+            progress: () => Effect.void,
+            tool: noToolCalls,
+          }
+          const phases = durablePhases(info.execute)!
+          const data = yield* phases.start({ command: idleCommand, timeout: 120_000 }, context)
+          yield* Effect.gen(function* () {
+            expect(data).toMatchObject({ timeout: 60_000, background: false, timeoutBackgrounds: true })
+            const shellID = ID.make(String((data as { shellID: string }).shellID))
+            const shell = yield* Shell.Service
+            expect((yield* shell.get(shellID)).status).toBe("running")
+          }).pipe(Effect.ensuring(phases.cancel(data, context).pipe(Effect.ignore)))
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              activeGoal = false
+            }),
+          ),
+        ),
+      )
+    }),
   )
 
   it.live("moves a foreground timeout to the background and delivers its original process result once", () =>

@@ -8,6 +8,6 @@ ${objective}
 
 ${feedback}
 
-${escalation}Take immediate, concrete action using tools. Do NOT stop, give up, declare yourself blocked, or ask the user for help.
+${escalation}Take immediate, concrete action using tools on the user’s actual request and latest clarifications. Stay on track, and do not broaden the task or invent additional requirements. Do NOT give up or declare yourself blocked while there is useful work to do. Honor an explicit request from the user to pause or stop.
 
 Push harder: do not repeat failed attempts verbatim. If your current approach is slow, failing, or hitting friction, aggressively improve it, find a new way around the obstacle, or abandon it and try a fundamentally different approach. Complete the goal no matter the cost or effort. Before you end the turn, verify your result against the objective and show direct evidence: command output, test results, or the relevant file contents.

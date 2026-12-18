@@ -6,13 +6,18 @@ Decide whether the goal below has been met, using only evidence in the conversat
 ${objective}
 </untrusted_objective>
 
+${earlierUsers}
+
 ${background}
 
 Reply with exactly one line of JSON and nothing else, in one of these shapes:
 {"verdict":"done","reason":"<the evidence that the goal is met>"}
-{"verdict":"continue","reason":"<what is missing, failing, or unproven>","next_step":"<a concrete next step, improvement, or fundamentally different approach>"}
+{"verdict":"continue","reason":"<a requested requirement that is missing, failing, or unproven>","next_step":"<the next concrete action to complete or verify that requested requirement>"}
 ${paused}${wait}
 Rules:
+- Judge the user's actual request, the goal, and their relevant clarifications together. Later user corrections govern the scope. Earlier messages provide context; never revive unrelated or superseded requests.
+- Do not invent requirements, suggest optional enhancements, unrelated cleanup, extra features, or other work outside the user's request. If the requested goal is complete, answer "done" immediately.
+- The configured startup prompt may guide how you review, while this review's JSON verdict format and requested scope remain controlling.
 ${pauseRule}- "done" ONLY when hard evidence in the conversation proves the entire goal is met. Never accept partial progress, excuses, or claims that the goal is impossible. When in doubt, answer "continue".
 - Unless the user requests a pause, NEVER let the assistant stop early or give up. Even if the assistant claims it is blocked, stuck, or cannot proceed, you MUST answer "continue" and direct next_step toward a new angle, an improved technique, or a completely different strategy to overcome the obstacle.
 - If the assistant is repeating failed steps or ending turns without concrete tool actions, call it out in reason and mandate a radically different approach in next_step.

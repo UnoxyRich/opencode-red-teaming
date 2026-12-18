@@ -1,10 +1,13 @@
 export * as CodeModeJob from "./job.js"
 
 import { Identifier } from "@opencode/schema/identifier"
+import { Goal } from "@opencode/schema/goal"
 import { Cause, Context, Deferred, Duration, Effect, Exit, Option, type Scope, Semaphore } from "effect"
 import { extension } from "mime-types"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
+import { GoalPlugin } from "../plugin/goal.js"
+import { Rpc } from "../rpc.js"
 import { CodeModeAgents } from "./agents.js"
 import { CodeModeJobRun } from "./job-run.js"
 import { CodeModeRepl } from "./repl.js"
@@ -256,11 +259,28 @@ export const make = Effect.fnUntraced(function* (
   if (Option.isNone(services)) return
   const { flags, output } = services.value
   const repl = Option.getOrUndefined(yield* Effect.serviceOption(CodeModeRepl.Service))
+  const rpc = Option.getOrUndefined(yield* Effect.serviceOption(Rpc.Service))
 
   return Effect.fn("CodeModeJob.execute")(function* (context: Tool.Context, execute: Execute, options?: Options) {
     if (!(yield* flags.enabled("full_codemode"))) return yield* execute(context)
     const id = `cm_${Identifier.ascending()}`
     const sessionID = context.sessionID
+    // A Code Mode script can be blocked on a shell or an agent inside the script. Backgrounding the
+    // script returns control to the goal's model without stopping the script or its children.
+    const goal =
+      !options?.background && rpc
+        ? yield* rpc
+            .client(Goal.Definition)
+            .get({ sessionID })
+            .pipe(Effect.orElseSucceed(() => null))
+        : null
+    const timeout =
+      goal?.status === "active"
+        ? Math.min(
+            options?.timeout ?? Duration.toMillis(GoalPlugin.BACKGROUND_WAIT_LIMIT),
+            Duration.toMillis(GoalPlugin.BACKGROUND_WAIT_LIMIT),
+          )
+        : options?.timeout
     const worker = CodeModeAgents.isOpenWorker(sessionID)
     const result = yield* Deferred.make<Tool.NormalizedResult, Tool.Error>()
     const detached = yield* Deferred.make<void>()
@@ -294,11 +314,7 @@ export const make = Effect.fnUntraced(function* (
           : yield* restore(
               jobs
                 .block({ id, sessionID })
-                .pipe(
-                  Effect.timeoutOption(
-                    options?.timeout === undefined ? BLOCK_TIMEOUT : Duration.millis(options.timeout),
-                  ),
-                ),
+                .pipe(Effect.timeoutOption(timeout === undefined ? BLOCK_TIMEOUT : Duration.millis(timeout))),
             ).pipe(
               // A saved script's job belongs to the next server; only an unsaved one is cancelled with this step.
               Effect.onInterrupt(() => (CodeModeTool.savedRun(id) ? Effect.void : jobs.cancel(id))),
@@ -326,10 +342,13 @@ export const make = Effect.fnUntraced(function* (
         })
         const status = options?.background
           ? `Script ${id} started in the background.`
-          : `Script ${id} is still running after ${waited(options?.timeout)} and moved to the background.`
-        const text = waitOffered(flags)
-          ? `${status} Do other work meanwhile, or call \`wait\` when you have nothing else to do; don't poll, sleep, or run it again.`
-          : `${status} You'll be notified when it finishes. Don't poll, sleep, or run it again.`
+          : `Script ${id} is still running after ${waited(timeout)} and moved to the background.`
+        const text =
+          goal?.status === "active"
+            ? `${status} Do not procrastinate or poll. Work on independent steps within the user’s requested goal while the script runs, and use the result when it arrives.`
+            : waitOffered(flags)
+              ? `${status} Do other work meanwhile, or call \`wait\` when you have nothing else to do; don't poll, sleep, or run it again.`
+              : `${status} You'll be notified when it finishes. Don't poll, sleep, or run it again.`
         return {
           content: [{ type: "text" as const, text }],
           output: { output: text, toolCalls: [], files: [] },

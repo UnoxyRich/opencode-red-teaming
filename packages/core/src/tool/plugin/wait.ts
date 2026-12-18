@@ -2,6 +2,8 @@ export * as WaitTool from "./wait.js"
 
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { SessionEvent } from "@opencode/schema/session-event"
+import { Goal } from "@opencode/schema/goal"
+import { GoalPlugin } from "../../plugin/goal.js"
 import { Clock, Context as EffectContext, Deferred, Duration, Effect, Schema, Stream } from "effect"
 import { Bus } from "../../bus.js"
 import { Flag } from "../../flag.js"
@@ -54,7 +56,7 @@ const jobLabel = (item: JobList.Item): string => {
   return `video: ${item.path}`
 }
 
-type Steer = "user_message" | "automation"
+type Steer = "user_message" | "automation" | "goal_reminder"
 type WakeReason = "job" | Steer | "timeout"
 
 function interrupt(items: readonly SessionInbox.Item[]): Steer | undefined {
@@ -62,6 +64,12 @@ function interrupt(items: readonly SessionInbox.Item[]): Steer | undefined {
     if (item.delivery !== "steer") continue
     if (item.type === "user") return "user_message"
     if (item.type === "synthetic" && item.payload.metadata?.source === "automation") return "automation"
+    if (
+      item.type === "synthetic" &&
+      item.payload.metadata?.source === "goal" &&
+      item.payload.metadata.reminder === true
+    )
+      return "goal_reminder"
   }
 }
 
@@ -140,7 +148,8 @@ export const Plugin = {
             Effect.scoped(
               Effect.gen(function* () {
                 const sessionID = context.sessionID
-                const capMs = yield* MaxWaitMs
+                let capMs = yield* MaxWaitMs
+                let goalWait = false
 
                 // Subscribe before reading the inbox so a steer cannot arrive in the gap.
                 const arrived = yield* Deferred.make<Steer>()
@@ -177,6 +186,7 @@ export const Plugin = {
                         toolOutput,
                         wokeBy,
                         timeoutMs: capMs,
+                        goalWait,
                         finished,
                         unclaimed,
                         running,
@@ -228,6 +238,23 @@ export const Plugin = {
                 const claimable = watch.filter((item) => INLINE_KINDS.has(item.kind)).map((item) => item.id)
                 const runningIds = watch.filter((item) => item.status === "running").map((item) => item.id)
                 if (runningIds.length === 0) return { output: "No background jobs are currently running." }
+
+                if (
+                  watch.some(
+                    (item) =>
+                      item.status === "running" &&
+                      (item.kind === "shell" || item.kind === "subagent" || item.kind === "codemode"),
+                  )
+                ) {
+                  const goal = yield* ctx
+                    .rpc(Goal.Definition)
+                    .get({ sessionID })
+                    .pipe(Effect.orElseSucceed(() => null))
+                  if (goal?.status === "active") {
+                    goalWait = true
+                    capMs = Math.min(capMs, Duration.toMillis(GoalPlugin.BACKGROUND_WAIT_LIMIT))
+                  }
+                }
 
                 const onHolding = yield* OnHolding
                 let wokeBy: WakeReason = "job"
@@ -284,6 +311,7 @@ const render = Effect.fnUntraced(function* (input: {
   readonly toolOutput: ToolOutput.Interface
   readonly wokeBy: WakeReason
   readonly timeoutMs: number
+  readonly goalWait: boolean
   readonly finished: ReadonlyArray<FinishedEntry>
   readonly unclaimed: ReadonlyArray<FinishedEntry>
   readonly running: ReadonlyArray<JobList.Item>
@@ -295,9 +323,16 @@ const render = Effect.fnUntraced(function* (input: {
     sections.push("Wait ended early because a user message arrived.")
   } else if (input.wokeBy === "automation") {
     sections.push("Wait ended early because an automation arrived.")
+  } else if (input.wokeBy === "goal_reminder") {
+    sections.push("Wait ended early because a goal reminder arrived. Keep working on the user’s goal.")
   } else if (input.wokeBy === "timeout" && input.finished.length === 0 && input.unclaimed.length === 0) {
     sections.push(`Wait timed out after ${formatElapsed(input.timeoutMs)} with no jobs finished.`)
   }
+
+  if (input.goalWait && input.wokeBy === "timeout" && input.running.length > 0)
+    sections.push(
+      "An active goal is still in progress. Do not procrastinate or repeatedly poll. Work on independent steps within the user’s requested scope while these jobs run. Wait again only if their result is genuinely required to complete the goal.",
+    )
 
   for (const entry of input.finished) {
     const duration = entry.durationMs !== undefined ? `, took ${formatElapsed(entry.durationMs)}` : ""

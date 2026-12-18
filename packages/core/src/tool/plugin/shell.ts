@@ -8,7 +8,7 @@ import type { Shell as ShellSchema } from "@opencode/schema/shell"
 import { ShellPersistent } from "@opencode/schema/shell-persistent"
 import { Tool } from "@opencode/schema/tool"
 import path from "path"
-import { Clock, Deferred, Effect, Exit, Fiber, Option, PlatformError, Schema, Stream, Struct } from "effect"
+import { Clock, Deferred, Duration, Effect, Exit, Fiber, Option, PlatformError, Schema, Stream, Struct } from "effect"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -16,6 +16,8 @@ import { CodeModeTool } from "../../codemode/tool.js"
 import { Environment } from "../../environment/index.js"
 import { Flag } from "../../flag.js"
 import { waitOffered } from "../wait-guidance.js"
+import { Goal } from "@opencode/schema/goal"
+import { GoalPlugin } from "../../plugin/goal.js"
 import { Job } from "../../job.js"
 import { FileAccess } from "../../file-access.js"
 import { Machine } from "../../machine/index.js"
@@ -683,7 +685,13 @@ export const Plugin = {
                   const prepared = yield* restore(
                     Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart),
                   )
-                  const final = persistent ? 0 : prepared.timeout
+                  const goal = timeoutBackgrounds
+                    ? yield* ctx.rpc(Goal.Definition).get({ sessionID: context.sessionID }).pipe(Effect.orElseSucceed(() => null))
+                    : null
+                  const goalLimit = Duration.toMillis(GoalPlugin.BACKGROUND_WAIT_LIMIT)
+                  const final = persistent ? 0 : goal?.status === "active"
+                    ? Math.min(prepared.timeout || goalLimit, goalLimit)
+                    : prepared.timeout
                   finalTimeout.value = final
                   preparedTarget.value = prepared.target
                   // A persistent shell has no timeout, and a direct foreground timeout moves the command to the
@@ -833,7 +841,21 @@ export const Plugin = {
             const elapsed = "timedOut" in result ? finalTimeout.value : undefined
             finalTimeout.value = 0
             yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
-            return backgroundResult(info, yield* Clock.currentTimeMillis, elapsed)
+            const output = backgroundResult(info, yield* Clock.currentTimeMillis, elapsed)
+            if (elapsed !== undefined && elapsed >= Duration.toMillis(GoalPlugin.BACKGROUND_WAIT_LIMIT)) {
+              const goal = yield* ctx
+                .rpc(Goal.Definition)
+                .get({ sessionID: context.sessionID })
+                .pipe(Effect.orElseSucceed(() => null))
+              if (goal?.status === "active")
+                return {
+                  ...output,
+                  output:
+                    output.output +
+                    "\n\nDo not procrastinate while this shell runs. Keep working on independent steps within the user’s requested goal and use the result when it arrives.",
+                }
+            }
+            return output
           }
           // The call reads the result now; its job no longer keeps the shell.
           yield* shell.release(info.id).pipe(Effect.ignore)

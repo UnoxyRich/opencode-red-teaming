@@ -5,12 +5,25 @@ import type { Plugin } from "@opencode/plugin/effect"
 import type { CommandDefinition } from "@opencode/plugin/effect/command"
 import { Event } from "@opencode/schema/event"
 import { Goal } from "@opencode/schema/goal"
+import { Database } from "@opencode/core/database/database"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { Location } from "@opencode/core/location"
 import { GoalPlugin } from "@opencode/core/plugin/goal"
 import { Session } from "@opencode/core/session"
+import { SessionContext } from "@opencode/core/session/context"
 import type { SessionEvent } from "@opencode/core/session/event"
-import { it } from "../lib/effect"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { tempLocationLayer } from "../fixture/location"
+import { offlineModels } from "../fixture/models"
+import { testEffect } from "../lib/effect"
 import { host } from "./host"
 
+const it = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Session.node, Database.node, SessionContext.node]), [
+    Location.node.replace(tempLocationLayer),
+    offlineModels,
+  ]),
+)
 const sessionID = Session.ID.make("ses_goal_watchdog")
 // A subagent working for the goal Session, and the subagent's own subagent.
 const child = Session.ID.make("ses_goal_watchdog_child")
@@ -36,14 +49,22 @@ const execution = (type: Execution["type"]): Execution => ({
 
 // SAFETY: the plugin reads only the type, sessionID, error.message, and reason of these events.
 const failed = (message: string) =>
-  ({ type: "session.execution.failed", data: { sessionID, error: { message } } }) as unknown as SessionEvent.Execution.Failed
+  ({
+    type: "session.execution.failed",
+    data: { sessionID, error: { message } },
+  }) as unknown as SessionEvent.Execution.Failed
 
 const interrupted = (reason: "user" | "shutdown") =>
-  ({ type: "session.execution.interrupted", data: { sessionID, reason } }) as unknown as SessionEvent.Execution.Interrupted
+  ({
+    type: "session.execution.interrupted",
+    data: { sessionID, reason },
+  }) as unknown as SessionEvent.Execution.Interrupted
 
 // SAFETY: the plugin reads only the type and Session ID of a step event.
-const step = (stepSessionID: Session.ID, type: "session.step.started" | "session.step.ended" = "session.step.started") =>
-  ({ type, data: { sessionID: stepSessionID } }) as unknown as SessionEvent.Step.Started | SessionEvent.Step.Ended
+const step = (
+  stepSessionID: Session.ID,
+  type: "session.step.started" | "session.step.ended" = "session.step.started",
+) => ({ type, data: { sessionID: stepSessionID } }) as unknown as SessionEvent.Step.Started | SessionEvent.Step.Ended
 
 /** Runs the goal plugin against stubbed domains: plugin storage in memory, and RPC that records what it publishes. */
 const run = Effect.fnUntraced(function* (seed?: Goal.State) {
@@ -112,8 +133,7 @@ const run = Effect.fnUntraced(function* (seed?: Goal.State) {
   // Let the forked event watcher and startup sweep start.
   yield* Effect.yieldNow
   return {
-    goal: () =>
-      Option.getOrUndefined(Schema.decodeUnknownOption(Goal.State)(stored.get(`session:${sessionID}`))),
+    goal: () => Option.getOrUndefined(Schema.decodeUnknownOption(Goal.State)(stored.get(`session:${sessionID}`))),
     changed,
     synthetics,
     get: () => handlers.get?.({ sessionID }) ?? Effect.die("the goal RPC was not registered"),
@@ -136,6 +156,21 @@ const run = Effect.fnUntraced(function* (seed?: Goal.State) {
 })
 
 describe("goal plugin waiting", () => {
+  it.effect("advances the goal revision on pause and resume within one clock tick", () =>
+    Effect.gen(function* () {
+      const plugin = yield* run()
+      yield* plugin.command("Ship the release")
+      const original = yield* plugin.get()
+      yield* plugin.command("pause")
+      const paused = yield* plugin.get()
+      yield* plugin.command("resume")
+      const resumed = yield* plugin.get()
+      expect(paused!.updatedAt).toBeGreaterThan(original!.updatedAt)
+      expect(resumed!.updatedAt).toBeGreaterThan(paused!.updatedAt)
+      expect(resumed).toEqual(plugin.goal() ?? null)
+    }),
+  )
+
   it.effect("pauses a goal an earlier server process left active when the plugin starts", () =>
     Effect.gen(function* () {
       const plugin = yield* run({
@@ -155,33 +190,35 @@ describe("goal plugin waiting", () => {
     }),
   )
 
-  it.effect("wakes a goal with a pivot continuation when it sits idle past the limit, and not while the Session keeps running", () =>
-    Effect.gen(function* () {
-      const plugin = yield* run()
-      yield* plugin.command("Ship the release")
-      expect(plugin.goal()).toMatchObject({ status: "active" })
-      const initialSynthetics = plugin.synthetics.length
+  it.effect(
+    "wakes a goal with a pivot continuation when it sits idle past the limit, and not while the Session keeps running",
+    () =>
+      Effect.gen(function* () {
+        const plugin = yield* run()
+        yield* plugin.command("Ship the release")
+        expect(plugin.goal()).toMatchObject({ status: "active" })
+        const initialSynthetics = plugin.synthetics.length
 
-      // Waiting on background work: the execution ended with the goal still active.
-      yield* plugin.emit("session.execution.succeeded")
-      yield* TestClock.adjust(Duration.subtract(GoalPlugin.WAIT_LIMIT, Duration.minutes(1)))
-      // The background work reports: the Session runs again, which cancels the wait.
-      yield* plugin.emit("session.execution.started")
-      yield* TestClock.adjust(Duration.minutes(5))
-      expect(plugin.goal()).toMatchObject({ status: "active", rounds: 0 })
-      expect(plugin.synthetics).toHaveLength(initialSynthetics)
+        // Waiting on background work: the execution ended with the goal still active.
+        yield* plugin.emit("session.execution.succeeded")
+        yield* TestClock.adjust(Duration.subtract(GoalPlugin.WAIT_LIMIT, Duration.minutes(1)))
+        // The background work reports: the Session runs again, which cancels the wait.
+        yield* plugin.emit("session.execution.started")
+        yield* TestClock.adjust(Duration.minutes(5))
+        expect(plugin.goal()).toMatchObject({ status: "active", rounds: 0 })
+        expect(plugin.synthetics).toHaveLength(initialSynthetics)
 
-      yield* plugin.emit("session.execution.succeeded")
-      yield* TestClock.adjust(GoalPlugin.WAIT_LIMIT)
-      expect(plugin.goal()).toMatchObject({
-        status: "active",
-        rounds: 1,
-        stalls: 1,
-        reason: "No background progress for 30 minutes; pivoting to a new approach",
-      })
-      expect(plugin.synthetics).toHaveLength(initialSynthetics + 1)
-      expect(plugin.synthetics.at(-1)?.text).toContain("No background progress for 30 minutes")
-    }),
+        yield* plugin.emit("session.execution.succeeded")
+        yield* TestClock.adjust(GoalPlugin.WAIT_LIMIT)
+        expect(plugin.goal()).toMatchObject({
+          status: "active",
+          rounds: 1,
+          stalls: 1,
+          reason: "No background progress for 30 minutes; pivoting to a new approach",
+        })
+        expect(plugin.synthetics).toHaveLength(initialSynthetics + 1)
+        expect(plugin.synthetics.at(-1)?.text).toContain("No background progress for 30 minutes")
+      }),
   )
 
   it.effect("keeps waiting while a descendant Session keeps running steps, then wakes instead of pausing", () =>

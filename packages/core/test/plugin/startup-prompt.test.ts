@@ -3,8 +3,9 @@ import { Effect, Layer } from "effect"
 import fs from "fs/promises"
 import path from "path"
 import type { SessionRequestMessage } from "@opencode/plugin/effect/session"
-import { LanguageModel, Media, Message, type LLMRequest, type MediaPart, type UserMessage } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { Media, Message, type LLMRequest, type MediaPart, type UserMessage } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { languageModel } from "../../../ai/test/lib/model"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -25,7 +26,7 @@ import { offlineModels } from "../fixture/models"
 import { tmpdirScoped } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
 
-const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("Acknowledged.", "work") })
+const llmLayer = TestLLM.layer({ fallback: TestLLM.text("Acknowledged.", "work") })
 const it = testEffect(
   Layer.merge(
     llmLayer,
@@ -40,10 +41,10 @@ const it = testEffect(
           resolve: () =>
             Effect.succeed(
               SessionRunnerModel.resolved(
-                LanguageModel.make({
+                languageModel({
                   id: "startup",
                   provider: "test",
-                  api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+                  api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
                 }),
                 {
                   capabilities: { tools: true, input: ["text"], output: ["text"] },
@@ -254,7 +255,9 @@ describe("startup prompt plugin", () => {
         media: Media.base64("AAAA", "image/png"),
         filename: "screen.png",
       }
-      const mediaMessages: Array<SessionRequestMessage> = [Message.make({ id: "u1", role: "user", content: [imagePart] })]
+      const mediaMessages: Array<SessionRequestMessage> = [
+        Message.make({ id: "u1", role: "user", content: [imagePart] }),
+      ]
       StartupPromptPlugin.attach(mediaMessages, "startup directive")
       const updated = mediaMessages[0]
       expect(updated?.role).toBe("user")

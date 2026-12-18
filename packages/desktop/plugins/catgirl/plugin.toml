@@ -1,0 +1,6 @@
+#:schema ../plugin.schema.json
+id = "catgirl"
+name = "Catgirl Overlay"
+version = "1.0.0"
+contract = "1.22"
+description = "Animated Catgirl and Femme companions with movable, resizable, persistent overlays."

@@ -16,6 +16,9 @@ import { FileAccess } from "../../file-access.js"
 import { Flag } from "../../flag.js"
 import { Instance } from "../../instance/service.js"
 import { Job } from "../../job.js"
+import { KV } from "../../kv.js"
+import { GoalPlugin } from "../../plugin/goal.js"
+import { PluginHost } from "../../plugin/host.js"
 import { Permission } from "../../permission.js"
 import { Plugin } from "../../plugin.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -122,6 +125,7 @@ export const layer = (options?: Options) =>
       const bus = yield* Bus.Service
       const jobs = yield* Job.Service
       const sessions = yield* Session.Service
+      const kv = Option.getOrUndefined(yield* Effect.serviceOption(KV.Service))
       const instances = yield* Instance.Service
       const snapshots = yield* CodeModeSnapshots.Service
       const repl = yield* CodeModeRepl.Service
@@ -1541,7 +1545,10 @@ export const layer = (options?: Options) =>
             }),
             { discard: true },
           )
-        }).pipe(Effect.scoped),
+        }).pipe(
+          Effect.scoped,
+          Effect.andThen(kv ? GoalPlugin.resumePersisted(PluginHost.storage(kv, GoalPlugin.ID), sessions, wake) : Effect.void),
+        ),
       })
     }),
   )
@@ -1555,6 +1562,7 @@ export const node = makeGlobalNode({
     Bus.node,
     CodeModeRepl.node,
     Job.node,
+    KV.node,
     Session.node,
     Instance.node,
     Database.node,

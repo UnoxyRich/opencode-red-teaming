@@ -12,6 +12,7 @@ import { Location } from "@opencode/core/location"
 import { GoalPlugin } from "@opencode/core/plugin/goal"
 import { Session } from "@opencode/core/session"
 import { SessionContext } from "@opencode/core/session/context"
+import { SessionExecution } from "@opencode/core/session/execution"
 import type { SessionEvent } from "@opencode/core/session/event"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { tempLocationLayer } from "../fixture/location"
@@ -20,7 +21,7 @@ import { testEffect } from "../lib/effect"
 import { host } from "./host"
 
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Session.node, Database.node, SessionContext.node]), [
+  AppNodeBuilder.build(LayerNode.group([Session.node, SessionExecution.node, Database.node, SessionContext.node]), [
     Location.node.replace(tempLocationLayer),
     offlineModels,
   ]),
@@ -77,6 +78,7 @@ const run = Effect.fnUntraced(function* (seed?: Goal.State) {
     description?: string
     metadata?: Record<string, unknown>
   }> = []
+  let syntheticFailures = 0
   let idleHook: ((event: SessionIdle) => Effect.Effect<void>) | undefined
   const handlers: { get?: (input: { sessionID: string }) => Effect.Effect<Goal.State | null> } = {}
   const events = yield* Queue.unbounded<Watched>()
@@ -98,8 +100,14 @@ const run = Effect.fnUntraced(function* (seed?: Goal.State) {
     get: (input) => Effect.sync(() => info(input.sessionID)),
     update: () => Effect.void,
     synthetic: ((input: (typeof synthetics)[number]) =>
-      Effect.sync(() => {
-        synthetics.push(input)
+      Effect.suspend(() => {
+        if (syntheticFailures > 0) {
+          syntheticFailures--
+          return Effect.fail(new Error("temporary synthetic admission failure"))
+        }
+        return Effect.sync(() => {
+          synthetics.push(input)
+        })
       })) as never,
   }
   yield* GoalPlugin.Plugin.effect(
@@ -146,6 +154,9 @@ const run = Effect.fnUntraced(function* (seed?: Goal.State) {
     goal: () => Option.getOrUndefined(Schema.decodeUnknownOption(Goal.State)(stored.get(`session:${sessionID}`))),
     changed,
     synthetics,
+    failNextSynthetic: () => {
+      syntheticFailures++
+    },
     ordinarySynthetics: () => synthetics.filter((item) => !item.metadata?.timedReminder),
     timedReminders: (kind: string) => synthetics.filter((item) => item.metadata?.timedReminder === kind),
     idle: (background: SessionIdle["background"]) =>
@@ -185,7 +196,7 @@ describe("goal plugin waiting", () => {
     }),
   )
 
-  it.effect("pauses a goal an earlier server process left active when the plugin starts", () =>
+  it.effect("rearms a saved active goal when its execution resumes after a restart", () =>
     Effect.gen(function* () {
       const plugin = yield* run({
         id: "goal-earlier",
@@ -197,10 +208,17 @@ describe("goal plugin waiting", () => {
         updatedAt: 0,
       })
 
+      yield* plugin.idle([
+        { kind: "subagent", sessionID, childSessionID: child, agent: "build", description: "finish CI" },
+      ])
       expect(plugin.goal()).toMatchObject({
-        status: "paused",
-        reason: "The server restarted while the goal was active",
+        status: "active",
+        rounds: 1,
+        reason: "The server restarted; continuing the unfinished goal from its saved progress.",
       })
+      expect(plugin.goal()?.boot).not.toBe("an-earlier-process")
+      yield* TestClock.adjust(GoalPlugin.REMINDER_INTERVAL)
+      expect(plugin.timedReminders("periodic")).toHaveLength(1)
     }),
   )
 
@@ -369,6 +387,22 @@ describe("goal plugin waiting", () => {
       yield* TestClock.adjust(GoalPlugin.RETRY_BASE)
       expect(plugin.goal()).toMatchObject({ status: "active", rounds: 3, stalls: 3 })
       expect(plugin.synthetics).toHaveLength(initialSynthetics + 3)
+    }),
+  )
+
+  it.effect("retries a failed recovery message without advancing the goal until it is admitted", () =>
+    Effect.gen(function* () {
+      const plugin = yield* run()
+      yield* plugin.command("Ship the release")
+      const initialSynthetics = plugin.synthetics.length
+      plugin.failNextSynthetic()
+      yield* plugin.fail("temporary execution failure")
+      yield* TestClock.adjust(GoalPlugin.RETRY_BASE)
+      expect(plugin.goal()).toMatchObject({ status: "active", rounds: 0 })
+      expect(plugin.synthetics).toHaveLength(initialSynthetics)
+      yield* TestClock.adjust(Duration.times(GoalPlugin.RETRY_BASE, 2))
+      expect(plugin.goal()).toMatchObject({ status: "active", rounds: 1, stalls: 1 })
+      expect(plugin.synthetics).toHaveLength(initialSynthetics + 1)
     }),
   )
 

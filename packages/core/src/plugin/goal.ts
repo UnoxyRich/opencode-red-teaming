@@ -11,6 +11,7 @@ import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { KV } from "../kv.js"
 import { Session } from "../session.js"
 import { SessionContext } from "../session/context.js"
+import { SessionExecution } from "../session/execution.js"
 import { SessionHistory } from "../session/history.js"
 import { SessionInbox } from "../session/inbox.js"
 import type { SessionMessage } from "../session/message.js"
@@ -31,7 +32,7 @@ export const WAIT_LIMIT = Duration.minutes(30)
 export const RETRY_BASE = Duration.seconds(5)
 /** Maximum backoff between error-recovery retries for an active goal. */
 export const RETRY_MAX = Duration.minutes(2)
-// Identifies this server process. A goal armed by an earlier process comes back paused instead of resuming on its own.
+// Identifies the process currently driving the goal. An active goal survives a restart.
 // Created on first use: Workers forbid random values while a module loads.
 let processBoot: string | undefined
 const boot = () => (processBoot ??= crypto.randomUUID())
@@ -42,6 +43,8 @@ type State = Goal.State
 const decodeState = Schema.decodeUnknownOption(Goal.State)
 // Storage key prefix of a Session's goal. Plugin storage is the plugin's own, so children and forks start without one.
 const PREFIX = "session:"
+export const ID = "opencode.goal"
+const RESTART_REASON = "The server restarted; continuing the unfinished goal from its saved progress."
 
 const Verdict = Schema.Struct({
   verdict: Schema.Literals(["done", "continue", "paused", "wait"]),
@@ -53,10 +56,118 @@ const decodeVerdict = Schema.decodeUnknownOption(Schema.fromJsonString(Verdict))
 
 const USAGE = "Usage: /goal <objective> | pause | resume | clear"
 
+// Read back to the last kickoff, resume or continuation. The active context can lose both the
+// marker and a user stop to compaction, so page through stored history instead.
+const round = Effect.fn("GoalPlugin.round")(function* (
+  sessions: Pick<Session.Interface, "messages">,
+  sessionID: Session.ID,
+  goalID: string,
+) {
+  const limit = 20
+  const texts: string[] = []
+  let progress = false
+  let cursor: SessionMessage.ID | undefined
+  while (true) {
+    const messages = yield* sessions.messages({
+      sessionID,
+      order: "desc",
+      limit,
+      cursor: cursor ? { id: cursor, direction: "next" } : undefined,
+    })
+    for (const message of messages) {
+      // Kickoffs with attachments are stored as user messages.
+      if (
+        (message.type === "synthetic" || message.type === "user") &&
+        message.metadata?.goalID === goalID &&
+        message.metadata.reminder !== true
+      )
+        return { found: true, progress, users: excerpts(texts.reverse()), boundaryID: message.id }
+      if (message.type === "user") {
+        const text = message.text.trim()
+        if (text) texts.push(text)
+      }
+      if (message.type === "assistant" && message.content.some((part) => part.type === "tool")) progress = true
+      // A completed compaction hides earlier tool calls from the active context and counts as progress.
+      if (message.type === "compaction" && message.status === "completed") progress = true
+    }
+    if (messages.length < limit) return { found: false, progress: false, users: undefined, boundaryID: undefined }
+    cursor = messages.at(-1)?.id
+  }
+})
+
+/**
+ * The managed server calls this after its ordinary session/job recovery has finished.
+ * Only goals left active by an earlier process are eligible to wake.
+ */
+export const resumePersisted = Effect.fn("GoalPlugin.resumePersisted")(function* (
+  storage: KV.Interface,
+  sessions: Pick<Session.Interface, "get" | "active" | "inbox" | "messages" | "synthetic">,
+  wake: (sessionID: Session.ID) => Effect.Effect<void>,
+) {
+  const stored = yield* KV.scanAll(storage, PREFIX, 100)
+  yield* Effect.forEach(
+    stored,
+    (entry) => {
+      const sessionID = Session.ID.make(entry.key.slice(PREFIX.length))
+      return Effect.gen(function* () {
+        const goal = Option.getOrUndefined(decodeState(yield* storage.get(entry.key)))
+        if (goal?.status !== "active" || goal.boot === boot()) return
+        const session = yield* sessions
+          .get(sessionID)
+          .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(undefined)))
+        if (!session) return yield* storage.remove(entry.key)
+        if (session.time.archived || session.revert || (yield* sessions.active).has(sessionID)) return
+        // A user's stop can be recorded before the goal plugin observes the event.
+        if (
+          session.outcome === "interrupted" &&
+          session.time.idle &&
+          DateTime.toEpochMillis(session.time.idle) >= goal.updatedAt
+        ) {
+          yield* storage.set(entry.key, {
+            ...goal,
+            status: "paused",
+            reason: "Stopped by the user",
+            updatedAt: yield* updatedAt(goal),
+          })
+          return
+        }
+        const inbox = yield* sessions.inbox(sessionID)
+        const pendingGoal = inbox.some(
+          (item) =>
+            (item.type === "user" || item.type === "synthetic") &&
+            item.payload.metadata?.goalID === goal.id &&
+            item.payload.metadata.reminder !== true,
+        )
+        if (!pendingGoal && !(yield* round(sessions, sessionID, goal.id)).found) return yield* storage.remove(entry.key)
+        if (inbox.some((item) => item.type === "user" || item.type === "synthetic")) return yield* wake(sessionID)
+        // Preserve the previous round boundary so the reviewer still sees user instructions from before the restart.
+        yield* sessions.synthetic({
+          sessionID,
+          delivery: "steer",
+          text: continuation(goal, [
+            RESTART_REASON,
+            "Inspect saved state, existing jobs and prior results before repeating any actions.",
+          ]),
+          metadata: { source: "goal", goalID: goal.id, reminder: true, timedReminder: "restart" },
+        })
+      }).pipe(
+        locks.withLock(sessionID),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("failed to resume persisted goal", { sessionID, cause }),
+        ),
+      )
+    },
+    { discard: true },
+  )
+})
+
 export const Plugin = define({
-  id: "opencode.goal",
+  id: ID,
   effect: Effect.fn(function* (ctx) {
     const sessions = yield* Session.Service
+    const execution = yield* SessionExecution.Service
     const database = yield* Database.Service
     const context = yield* SessionContext.Service
     const reminders = yield* FiberMap.make<Session.ID>()
@@ -146,7 +257,13 @@ export const Plugin = define({
         if (kind === "waiting" && !waitingFor.has(sessionID)) return false
         // A pending reminder or continuation already gives the model the objective. Do not pile up messages
         // while the model is blocked on a tool, or steer ahead of an input the user just sent.
-        if (yield* SessionInbox.has(database.db, sessionID, "input")) return true
+        const session = yield* ctx.session.get({ sessionID })
+        if (session.time.archived) return false
+        if (session.revert) return true
+        if (yield* SessionInbox.has(database.db, sessionID, "input")) {
+          if (!(yield* execution.isActive(sessionID))) yield* execution.wake(sessionID)
+          return true
+        }
         yield* ctx.session.synthetic({
           sessionID,
           delivery: "steer",
@@ -179,61 +296,109 @@ export const Plugin = define({
         }),
       ).pipe(Effect.asVoid)
 
-    const continueGoal = Effect.fn("GoalPlugin.continue")(function* (
-      sessionID: Session.ID,
-      expected: State,
-      options: {
-        readonly reason: string
-        readonly stalls: number
-        readonly feedback: ReadonlyArray<string | undefined>
-        readonly escalate?: string
+    const activeGoal = Effect.fn("GoalPlugin.active")(
+      function* (sessionID: Session.ID) {
+        const goal = yield* read(sessionID)
+        if (goal?.status !== "active") return
+        if (goal.boot !== boot()) {
+          const session = yield* ctx.session.get({ sessionID })
+          if (session.time.archived || session.revert) return
+          if (
+            session.outcome === "interrupted" &&
+            session.time.idle &&
+            DateTime.toEpochMillis(session.time.idle) >= goal.updatedAt
+          ) {
+            yield* write(sessionID, {
+              ...goal,
+              status: "paused",
+              reason: "Stopped by the user",
+              updatedAt: yield* updatedAt(goal),
+            })
+            return
+          }
+          const resumed = { ...goal, boot: boot(), reason: RESTART_REASON, updatedAt: yield* updatedAt(goal) }
+          yield* write(sessionID, resumed)
+          yield* scheduleReminders(sessionID, goal.id)
+          return { goal: resumed, restarted: true }
+        }
+        if (!(yield* FiberMap.has(reminders, sessionID))) yield* scheduleReminders(sessionID, goal.id)
+        return { goal, restarted: false }
       },
-    ) {
-      const next: State = {
-        ...expected,
-        rounds: expected.rounds + 1,
-        stalls: options.stalls,
-        reason: options.reason,
-        updatedAt: yield* updatedAt(expected),
-      }
-      if (!(yield* replace(sessionID, expected, next))) return false
-      // No description: timelines hide the continuation, and the pinned goal shows that the loop is still running.
-      yield* ctx.session.synthetic({
-        sessionID,
-        text: continuation(next, options.feedback, options.escalate),
-        metadata: { source: "goal", goalID: next.id },
-      })
-      return true
-    })
+      (effect, sessionID) => locks.withLock(sessionID)(effect),
+    )
+
+    const continueGoal = Effect.fn("GoalPlugin.continue")(
+      function* (
+        sessionID: Session.ID,
+        expected: State,
+        options: {
+          readonly reason: string
+          readonly stalls: number
+          readonly feedback: ReadonlyArray<string | undefined>
+          readonly escalate?: string
+        },
+      ) {
+        if (!sameRevision(yield* read(sessionID), expected)) return false
+        const next: State = {
+          ...expected,
+          rounds: expected.rounds + 1,
+          stalls: options.stalls,
+          reason: options.reason,
+          updatedAt: yield* updatedAt(expected),
+        }
+        // No description: timelines hide the continuation, and the pinned goal shows that the loop is still running.
+        yield* ctx.session.synthetic({
+          sessionID,
+          text: continuation(next, options.feedback, options.escalate),
+          metadata: { source: "goal", goalID: next.id },
+        })
+        yield* write(sessionID, next)
+        return true
+      },
+      (effect, sessionID) => locks.withLock(sessionID)(Effect.uninterruptible(effect)),
+    )
 
     const recover = Effect.fn("GoalPlugin.recover")(function* (sessionID: Session.ID, reason: string) {
-      const goal = yield* read(sessionID)
-      if (goal?.status !== "active" || goal.boot !== boot()) return
-      const attempt = (failures.get(sessionID) ?? 0) + 1
-      failures.set(sessionID, attempt)
+      const active = yield* activeGoal(sessionID)
+      if (!active) return
+      const goal = active.goal
       yield* FiberMap.remove(timers, sessionID)
       yield* FiberMap.run(
         recoveries,
         sessionID,
-        Effect.sleep(retryDelay(attempt)).pipe(
-          Effect.andThen(
-            Effect.gen(function* () {
-              const current = yield* read(sessionID)
-              if (current?.id !== goal.id || current.status !== "active" || current.boot !== boot()) return
-              const stalls = (current.stalls ?? 0) + 1
-              yield* continueGoal(sessionID, current, {
+        Effect.gen(function* () {
+          while (true) {
+            const attempt = (failures.get(sessionID) ?? 0) + 1
+            failures.set(sessionID, attempt)
+            yield* Effect.sleep(retryDelay(attempt))
+            const current = yield* read(sessionID)
+            if (current?.id !== goal.id || current.status !== "active" || current.boot !== boot()) return
+            if (yield* SessionInbox.has(database.db, sessionID, "input")) {
+              yield* execution.wake(sessionID)
+              return
+            }
+            const stalls = (current.stalls ?? 0) + 1
+            const recovered = yield* continueGoal(sessionID, current, {
+              reason,
+              stalls,
+              feedback: [
                 reason,
-                stalls,
-                feedback: [
-                  reason,
-                  "Recover immediately from the error. Diagnose what failed, adapt your technique, or switch to a completely different approach to complete the goal.",
-                ],
-                escalate: escalation(stalls, false, false),
-              })
-            }),
-          ),
-          Effect.catchCause((cause) => Effect.logWarning("failed to recover an active goal", { sessionID, cause })),
-        ),
+                "Recover immediately from the error. Diagnose what failed, adapt your technique, or switch to a completely different approach to complete the goal.",
+              ],
+              escalate: escalation(stalls, false, false),
+            }).pipe(
+              Effect.as(true),
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning("failed to recover active goal; retrying", { sessionID, cause }).pipe(
+                    Effect.as(false),
+                  ),
+              ),
+            )
+            if (recovered) return
+          }
+        }),
       ).pipe(Effect.asVoid)
     })
 
@@ -241,41 +406,6 @@ export const Plugin = define({
       return (yield* sessions.inbox(sessionID)).some(
         (item) => (item.type === "user" || item.type === "synthetic") && item.payload.metadata?.goalID === goalID,
       )
-    })
-
-    // Read back to the last kickoff, resume or continuation. The active context can lose both the
-    // marker and a user stop to compaction, so page through stored history instead.
-    const round = Effect.fn("GoalPlugin.round")(function* (sessionID: Session.ID, goalID: string) {
-      const limit = 20
-      const texts: string[] = []
-      let progress = false
-      let cursor: SessionMessage.ID | undefined
-      while (true) {
-        const messages = yield* sessions.messages({
-          sessionID,
-          order: "desc",
-          limit,
-          cursor: cursor ? { id: cursor, direction: "next" } : undefined,
-        })
-        for (const message of messages) {
-          // Kickoffs with attachments are stored as user messages.
-          if (
-            (message.type === "synthetic" || message.type === "user") &&
-            message.metadata?.goalID === goalID &&
-            message.metadata.reminder !== true
-          )
-            return { found: true, progress, users: excerpts(texts.reverse()), boundaryID: message.id }
-          if (message.type === "user") {
-            const text = message.text.trim()
-            if (text) texts.push(text)
-          }
-          if (message.type === "assistant" && message.content.some((part) => part.type === "tool")) progress = true
-          // A completed compaction hides earlier tool calls from the active context and counts as progress.
-          if (message.type === "compaction" && message.status === "completed") progress = true
-        }
-        if (messages.length < limit) return { found: false, progress: false, users: undefined, boundaryID: undefined }
-        cursor = messages.at(-1)?.id
-      }
     })
 
     const judge = Effect.fn("GoalPlugin.judge")(function* (
@@ -334,10 +464,9 @@ export const Plugin = define({
       sessionID: Session.ID,
       background: ReadonlyArray<SessionIdleBackground>,
     ) {
-      const goal = yield* snapshot(sessionID)
-      if (goal?.status !== "active") return
-      if (goal.boot !== boot())
-        return yield* settle(sessionID, goal, "paused", "The server restarted while the goal was active")
+      const active = yield* activeGoal(sessionID)
+      if (!active) return
+      const goal = active.goal
       // The parent should look for useful work after one minute even if its subagent is making progress.
       if (
         background.some(
@@ -359,8 +488,12 @@ export const Plugin = define({
       )
         return
       if (yield* pending(sessionID, goal.id)) return
-      const current = yield* round(sessionID, goal.id)
-      if (!current.found || !current.boundaryID) return
+      const current = yield* round(sessions, sessionID, goal.id)
+      // A revert can remove the kickoff before the asynchronous reconciliation subscriber runs.
+      if (!current.found || !current.boundaryID) {
+        yield* replace(sessionID, goal, undefined)
+        return
+      }
 
       // Only the Session's own shells wake it when they finish. A subagent's leftover shell wakes the subagent, so
       // waiting on it would leave this Session idle until the wait limit wakes the goal.
@@ -459,8 +592,21 @@ export const Plugin = define({
     yield* ctx.session.hook("experimental.step", (event) =>
       Effect.gen(function* () {
         const sessionID = event.sessionID
-        const goal = yield* snapshot(sessionID)
-        if (goal?.status !== "active" || goal.boot !== boot()) return
+        const active = yield* activeGoal(sessionID)
+        if (!active) return
+        const goal = active.goal
+        if (active.restarted && !(yield* pending(sessionID, goal.id))) {
+          const current = yield* round(sessions, sessionID, goal.id)
+          if (!current.found) {
+            yield* replace(sessionID, goal, undefined)
+            return
+          }
+          event.messages.push({
+            text: continuation(goal, [RESTART_REASON, "Read saved results and continue the remaining requested work."]),
+            metadata: { source: "goal", goalID: goal.id, reminder: true },
+          })
+          return
+        }
         const checkpoint = yield* SessionHistory.compactionBeforeStep(database.db, sessionID)
         if (!checkpoint || (yield* pending(sessionID, goal.id))) return
 
@@ -468,7 +614,8 @@ export const Plugin = define({
         if (!messages) return
         const objective = objectiveBlock(goal.objective)
         if (messages.some((message) => message.role === "user" && Message.text(message).includes(objective))) return
-        if (!(yield* round(sessionID, goal.id)).found || !sameRevision(yield* snapshot(sessionID), goal)) return
+        if (!(yield* round(sessions, sessionID, goal.id)).found || !sameRevision(yield* snapshot(sessionID), goal))
+          return
         event.messages.push({
           text: render(REMINDER, { objective: escape(goal.objective) }),
           metadata: { source: "goal", goalID: goal.id, reminder: true },
@@ -479,9 +626,9 @@ export const Plugin = define({
     // Wake a goal after one minute waiting on a shell, subagent or script so the parent can make independent progress.
     // Other idle states retain the longer watchdog, which pivots if all background activity has stalled.
     const watch = (sessionID: Session.ID) =>
-      snapshot(sessionID).pipe(
-        Effect.flatMap((goal) =>
-          goal?.status !== "active" || goal.boot !== boot()
+      activeGoal(sessionID).pipe(
+        Effect.flatMap((active) =>
+          !active
             ? Effect.void
             : FiberMap.run(
                 timers,
@@ -490,12 +637,12 @@ export const Plugin = define({
                   Effect.andThen(
                     Effect.gen(function* () {
                       if (waitingFor.has(sessionID)) {
-                        yield* remind(sessionID, goal.id, "waiting")
+                        yield* remind(sessionID, active.goal.id, "waiting")
                         return
                       }
                       const reason = `No background progress for ${Duration.toMinutes(WAIT_LIMIT)} minutes; pivoting to a new approach`
-                      const stalls = (goal.stalls ?? 0) + 1
-                      yield* continueGoal(sessionID, goal, {
+                      const stalls = (active.goal.stalls ?? 0) + 1
+                      yield* continueGoal(sessionID, active.goal, {
                         reason,
                         stalls,
                         feedback: [
@@ -541,6 +688,7 @@ export const Plugin = define({
           "session.inbox.cancelled",
           "session.revert.committed",
           "session.deleted",
+          "session.archived",
         ],
       })
       .pipe(
@@ -550,12 +698,19 @@ export const Plugin = define({
             failures.delete(sessionID)
             return cancelTimers(sessionID).pipe(Effect.andThen(ctx.storage.remove(PREFIX + sessionID)))
           }
+          if (event.type === "session.archived") {
+            failures.delete(sessionID)
+            return cancelTimers(sessionID).pipe(
+              Effect.andThen(pauseActive(sessionID, "Session archived by the user")),
+              Effect.catchCause((cause) => Effect.logWarning("failed to pause archived goal", { sessionID, cause })),
+            )
+          }
           if (event.type === "session.revert.committed" || event.type === "session.inbox.cancelled")
             return Effect.gen(function* () {
               const goal = yield* snapshot(sessionID)
               if (!goal || (yield* pending(sessionID, goal.id))) return
               // Cancelling a continuation or reverting only later work leaves the kickoff in history.
-              if ((yield* round(sessionID, goal.id)).found) return
+              if ((yield* round(sessions, sessionID, goal.id)).found) return
               if (yield* replace(sessionID, goal, undefined)) yield* cancelTimers(sessionID)
             }).pipe(Effect.catchCause((cause) => Effect.logWarning("failed to reconcile goal", { sessionID, cause })))
           if (event.type === "session.step.started" || event.type === "session.step.ended") {
@@ -578,7 +733,7 @@ export const Plugin = define({
             return recover(sessionID, `Recovering after session error: ${event.data.error.message}`).pipe(
               Effect.catchCause((cause) => Effect.logWarning("failed to schedule goal recovery", { sessionID, cause })),
             )
-          // Shutdown keeps the goal active; the next process sees the boot change and pauses it.
+          // Shutdown keeps the goal active so the next process can resume it.
           if (event.data.reason !== "user") return Effect.void
           failures.delete(sessionID)
           return cancelTimers(sessionID).pipe(
@@ -588,31 +743,6 @@ export const Plugin = define({
         }),
         Effect.forkScoped({ startImmediately: true }),
       )
-
-    // A goal an earlier process left active would show as running while nothing drives it, unless something wakes the
-    // Session, so pause those now; the boot check in the hook covers any that wake first. Goals of Sessions deleted
-    // while no instance listened are dropped. This assumes one server process per database: a second one would pause
-    // the first one's live goals.
-    yield* Effect.gen(function* () {
-      const stored = yield* KV.scanAll(ctx.storage, PREFIX, 100)
-      yield* Effect.forEach(
-        stored,
-        (entry) =>
-          Effect.gen(function* () {
-            const session = yield* ctx.session
-              .get({ sessionID: Session.ID.make(entry.key.slice(PREFIX.length)) })
-              .pipe(Effect.option)
-            if (Option.isNone(session)) return yield* ctx.storage.remove(entry.key)
-            const goal = Option.getOrUndefined(decodeState(entry.value))
-            if (goal?.status !== "active" || goal.boot === boot()) return
-            yield* settle(session.value.id, goal, "paused", "The server restarted while the goal was active")
-          }),
-        { discard: true },
-      )
-    }).pipe(
-      Effect.catchCause((cause) => Effect.logWarning("failed to pause goals left by an earlier process", { cause })),
-      Effect.forkScoped({ startImmediately: true }),
-    )
 
     yield* ctx.command.transform((editor) => {
       editor.add({

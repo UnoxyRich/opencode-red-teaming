@@ -17,6 +17,7 @@ import { PluginHost } from "@opencode/core/plugin/host"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Goal } from "@opencode/schema/goal"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -31,32 +32,35 @@ const llmLayer = TestLLM.layer({ fallback: TestLLM.text("Working on it", "work")
 const it = testEffect(
   Layer.merge(
     llmLayer,
-    AppNodeBuilder.build(LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node]), [
-      Global.node.replace(tempGlobalLayer),
-      offlineModels,
-      Watcher.node.replace(Watcher.configured({ enabled: false })),
-      LayerNodePlatform.aiClient.replace(llmLayer),
-      SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, {
-          select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
-          resolve: (session) =>
-            Effect.succeed(
-              SessionRunnerModel.resolved(
-                languageModel({
-                  id: session.model?.id ?? "goal",
-                  provider: "test",
-                  api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
-                }),
-                {
-                  capabilities: { tools: true, input: ["text"], output: ["text"] },
-                  cost: [],
-                  limit: { context: 200_000, output: 32_000 },
-                },
+    AppNodeBuilder.build(
+      LayerNode.group([Session.node, SessionRestart.node, LocationServiceMap.node, Job.node, KV.node]),
+      [
+        Global.node.replace(tempGlobalLayer),
+        offlineModels,
+        Watcher.node.replace(Watcher.configured({ enabled: false })),
+        LayerNodePlatform.aiClient.replace(llmLayer),
+        SessionRunnerModel.node.replace(
+          Layer.succeed(SessionRunnerModel.Service, {
+            select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+            resolve: (session) =>
+              Effect.succeed(
+                SessionRunnerModel.resolved(
+                  languageModel({
+                    id: session.model?.id ?? "goal",
+                    provider: "test",
+                    api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+                  }),
+                  {
+                    capabilities: { tools: true, input: ["text"], output: ["text"] },
+                    cost: [],
+                    limit: { context: 200_000, output: 32_000 },
+                  },
+                ),
               ),
-            ),
-        }),
-      ),
-    ]),
+          }),
+        ),
+      ],
+    ),
   ),
 )
 
@@ -99,6 +103,7 @@ describe("goal plugin", () => {
       expect(notices[0]?.type === "synthetic" && notices[0].text).toContain(
         "<untrusted_objective>\nMake the test suite pass\n</untrusted_objective>",
       )
+      expect(notices[0]?.type === "synthetic" && notices[0].text).toContain("full computer access available")
       expect(notices[1]?.type === "synthetic" && notices[1].text).toContain(
         "The parser test still fails.\nNext step: Fix the date parser.",
       )
@@ -446,7 +451,7 @@ describe("goal plugin", () => {
     }),
   )
 
-  it.live("does not remind or review a delivered goal from a previous server after compaction", () =>
+  it.live("resumes and reminds a delivered goal from a previous server after compaction", () =>
     Effect.gen(function* () {
       const session = yield* project()
       const sessions = yield* Session.Service
@@ -461,9 +466,9 @@ describe("goal plugin", () => {
       yield* serve(verdicts.respond)
       yield* sessions.prompt({ sessionID: session.id, text: "Carry on" })
       yield* sessions.wait(session.id)
-      expect(yield* reminders(session.id)).toEqual([])
-      expect(verdicts.asked()).toBe(0)
-      expect(yield* goal(session.id)).toMatchObject({ status: "paused" })
+      expect(yield* reminders(session.id)).toMatchObject([{ metadata: { goalID: active.id, reminder: true } }])
+      expect(verdicts.asked()).toBe(1)
+      expect(yield* goal(session.id)).toMatchObject({ status: "complete" })
     }),
   )
 
@@ -906,30 +911,42 @@ describe("goal plugin", () => {
     }),
   )
 
-  it.live("pauses a goal set by an earlier server process instead of continuing it", () =>
+  it.live("automatically resumes and completes a persisted goal after server recovery", () =>
     Effect.gen(function* () {
       const session = yield* project()
       const sessions = yield* Session.Service
-      const verdicts = reviewer('{"verdict":"continue","reason":"Not yet."}')
+      const saved = yield* startGoal(session.id)
+      yield* setGoal(session.id, { ...saved, boot: "an-earlier-process" })
+      const verdicts = reviewer('{"verdict":"done","reason":"CI verified."}')
       yield* serve(verdicts.respond)
-      yield* setGoal(session.id, {
-        id: "goal-earlier",
-        objective: "Migrate the database",
-        status: "active",
-        rounds: 3,
-        maxRounds: 20,
-        boot: "an-earlier-process",
-        updatedAt: 0,
-      })
-
-      yield* sessions.prompt({ sessionID: session.id, text: "Server came back" })
+      const restart = yield* SessionRestart.Service
+      yield* restart.resumeSuspendedSessions
       yield* sessions.wait(session.id)
 
-      expect(verdicts.asked()).toBe(0)
+      expect(verdicts.asked()).toBe(1)
+      expect(yield* reminders(session.id)).toMatchObject([{ metadata: { timedReminder: "restart", goalID: saved.id } }])
       expect(yield* goal(session.id)).toMatchObject({
-        status: "paused",
-        reason: "The server restarted while the goal was active",
+        status: "complete",
+        reason: "CI verified.",
       })
+    }),
+  )
+
+  it.live("does not wake a manually paused goal after server recovery", () =>
+    Effect.gen(function* () {
+      const session = yield* project()
+      const sessions = yield* Session.Service
+      const saved = yield* startGoal(session.id)
+      yield* sessions.command({ sessionID: session.id, command: "goal", text: "pause" })
+      const paused = (yield* goal(session.id))!
+      yield* setGoal(session.id, { ...paused, boot: "an-earlier-process" })
+      const verdicts = reviewer()
+      yield* serve(verdicts.respond)
+      const restart = yield* SessionRestart.Service
+      yield* restart.resumeSuspendedSessions
+      yield* sessions.wait(session.id)
+      expect(verdicts.asked()).toBe(0)
+      expect(yield* goal(session.id)).toMatchObject({ id: saved.id, status: "paused", reason: "Paused by the user" })
     }),
   )
 
